@@ -294,7 +294,7 @@ print_status_banner() {
 
     cat <<EOF
 ========================================================================
-  OnionMint OS v0.3.1 — Headless Amnesic AI Compute Appliance (RAM-Only)
+  OnionMint OS v0.3.2 — Headless Amnesic AI Compute Appliance (RAM-Only)
 ========================================================================
   Hardware RAM : ${avail_mb} MB available / ${total_mb} MB total (Swap: OFF)
   LAN Address  : ${lan_ip}
@@ -457,6 +457,7 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 11490), H).serve_forever()
 
     if [ -f "$worker_py" ] && [ -n "$ONIONMINT_ACCOUNT_KEY" ]; then
         export PYTHONPATH="/opt/onionmint-os"
+        export ONIONMINT_ALLOW_CPU_LLAMA_SERVER="1"
         # Mount a dedicated 75%-RAM volatile tmpfs for model weights (/run defaults to only 10% RAM on Debian)
         local model_tmpfs="/var/cache/onionmint-models"
         mkdir -p "$model_tmpfs"

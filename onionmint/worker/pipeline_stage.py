@@ -4792,6 +4792,74 @@ def find_llama_server_binary(device: str = "auto") -> dict[str, Any] | None:
     return cands[0] if cands else None
 
 
+def _has_torch_installed() -> bool:
+    try:
+        import importlib.util as _ilu
+        return _ilu.find_spec("torch") is not None
+    except Exception:
+        return False
+
+
+def find_llama_server_cpu_fallback() -> dict[str, Any] | None:
+    """Discover a native CPU llama-server binary for bare-metal CPU nodes (e.g. OnionMint OS) without PyTorch."""
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    raw_paths: list[Path] = []
+    env_bin = os.environ.get("ONIONMINT_LLAMA_SERVER_BIN", "").strip()
+    if env_bin:
+        raw_paths.append(Path(env_bin))
+    which_hit = shutil.which("llama-server")
+    if which_hit:
+        raw_paths.append(Path(which_hit))
+    if os.name != "nt":
+        raw_paths.append(Path("/usr/local/bin/llama-server"))
+    repo_bin = Path(__file__).resolve().parents[2] / "bin"
+    if repo_bin.is_dir():
+        try:
+            raw_paths.extend(sorted(repo_bin.rglob(exe_name)))
+        except OSError:
+            pass
+    seen: set[str] = set()
+    for p in raw_paths:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        norm = os.path.normcase(str(resolved))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        try:
+            proc = subprocess.run(
+                [str(resolved), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return {
+                    "path": str(resolved),
+                    "backend": "cpu",
+                    "devices": [],
+                    "main_gpu": 0,
+                    "best_free_vram_mb": 0,
+                    "best_total_vram_mb": 0,
+                    "gpu_name": "CPU",
+                    "gpu_count": 0,
+                }
+        except Exception:
+            continue
+    return None
+
+
+def _allow_cpu_llama_server(device: str) -> bool:
+    if os.environ.get("ONIONMINT_ALLOW_CPU_LLAMA_SERVER", "").strip() == "1":
+        return True
+    return str(device or "auto").strip().lower() == "auto" and not _has_torch_installed()
+
+
 def _get_vlm_gguf_spec(model_id: str, model_meta: dict[str, Any] | None = None) -> dict[str, Any] | None:
     catalog: dict[str, dict[str, Any]] = dict(_VLM_GGUF_FALLBACK_CATALOG)
     try:
@@ -6570,39 +6638,53 @@ class LlamaServerSubprocessDriver:
             "-m",
             str(self.gguf_path),
         ]
+        is_cpu_only = str(self.backend or "").strip().lower() == "cpu"
         if self.mmproj_path is not None:
+            cmd.extend(["--mmproj", str(self.mmproj_path)])
+            if not is_cpu_only:
+                cmd.append("--mmproj-offload")
             cmd.extend([
-                "--mmproj",
-                str(self.mmproj_path),
-                "--mmproj-offload",
                 "--image-min-tokens",
                 "128",
                 "--image-max-tokens",
                 "384",
             ])
-        eff_main_gpu = 0 if self.gpu_ids else self.main_gpu
-        cmd.extend([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--main-gpu",
-            str(eff_main_gpu),
-            "-ngl",
-            "99",
-        ])
-        if len(self.gpu_ids) > 1:
-            weights = self.tensor_split if len(self.tensor_split) == len(self.gpu_ids) else [100.0 / len(self.gpu_ids)] * len(self.gpu_ids)
-            split_str = ",".join(
-                str(int(round(w))) if abs(w - round(w)) < 1e-3 else f"{w:.2f}"
-                for w in weights
-            )
+        if is_cpu_only:
+            cpu_threads = max(1, int(os.cpu_count() or 2))
             cmd.extend([
-                "--split-mode",
-                "layer",
-                "--tensor-split",
-                split_str,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "-ngl",
+                "0",
+                "-t",
+                str(cpu_threads),
             ])
+        else:
+            eff_main_gpu = 0 if self.gpu_ids else self.main_gpu
+            cmd.extend([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--main-gpu",
+                str(eff_main_gpu),
+                "-ngl",
+                "99",
+            ])
+            if len(self.gpu_ids) > 1:
+                weights = self.tensor_split if len(self.tensor_split) == len(self.gpu_ids) else [100.0 / len(self.gpu_ids)] * len(self.gpu_ids)
+                split_str = ",".join(
+                    str(int(round(w))) if abs(w - round(w)) < 1e-3 else f"{w:.2f}"
+                    for w in weights
+                )
+                cmd.extend([
+                    "--split-mode",
+                    "layer",
+                    "--tensor-split",
+                    split_str,
+                ])
         total_ctx = max(512, int(ctx_size)) * max(1, int(self.num_slots))
         cmd.extend([
             "-c",
@@ -8039,8 +8121,12 @@ class LlamaCppGgufStageBackend(BaseStageBackend):
             )
 
         bin_cands = find_llama_server_candidates(device=device)
+        if not bin_cands and _allow_cpu_llama_server(device):
+            cpu_cand = find_llama_server_cpu_fallback()
+            if cpu_cand is not None:
+                bin_cands = [cpu_cand]
         if not bin_cands:
-            raise RuntimeError("No GPU-capable llama-server binary found for LlamaCppGgufStageBackend.")
+            raise RuntimeError("No compatible llama-server binary found for LlamaCppGgufStageBackend.")
 
         eff_meta = dict(model_meta or {})
         if resolved_shards:
@@ -9349,7 +9435,10 @@ class LoadedModelManager:
                         hf_token=hf_token,
                         protect_slugs=self.active_cache_slugs(),
                     )
-                elif _is_gguf_model_spec(fmt, eff_repo, eff_meta, model_id=norm_mid) and is_full_layer and str(self.device).lower() != "cpu" and find_llama_server_candidates(device=self.device):
+                elif _is_gguf_model_spec(fmt, eff_repo, eff_meta, model_id=norm_mid) and is_full_layer and (
+                    (str(self.device).lower() != "cpu" and bool(find_llama_server_candidates(device=self.device)))
+                    or (_allow_cpu_llama_server(self.device) and find_llama_server_cpu_fallback() is not None)
+                ):
                     new_b = LlamaCppGgufStageBackend(
                         model_id=norm_mid,
                         hf_repo=eff_repo,
@@ -11975,8 +12064,10 @@ def main() -> None:
         if (
             not args.prepack_only
             and is_full_layer
-            and str(args.device).lower() != "cpu"
-            and bool(find_llama_server_candidates(device=args.device))
+            and (
+                (str(args.device).lower() != "cpu" and bool(find_llama_server_candidates(device=args.device)))
+                or (_allow_cpu_llama_server(args.device) and find_llama_server_cpu_fallback() is not None)
+            )
         ):
             backend = LlamaCppGgufStageBackend(
                 model_id=args.model_id,
