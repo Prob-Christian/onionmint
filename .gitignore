@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+dist/
+target/
+*.exe
+*.dll
+*.iso
+*.gguf
+*.gguf_file
+*.bin
+.env
+*.db
+*.log

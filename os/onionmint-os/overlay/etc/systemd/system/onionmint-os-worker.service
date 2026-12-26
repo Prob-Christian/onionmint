@@ -1,0 +1,16 @@
+[Unit]
+Description=OnionMint OS Headless Privacy Worker
+After=network.target systemd-udevd.service
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/onionmint-os-init.sh
+Restart=always
+RestartSec=8
+LimitCORE=0
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

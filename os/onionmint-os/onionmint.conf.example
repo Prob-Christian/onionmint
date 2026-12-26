@@ -1,0 +1,60 @@
+# ============================================================================
+# OnionMint OS — Drop-in Headless USB Configuration (onionmint.conf)
+# Save this file on the USB drive (FAT32 partition labeled ONIONMINT_CFG or
+# root of a USB stick). At boot, OnionMint OS reads ONLY these allowlisted
+# keys into volatile RAM (0600) and immediately unmounts the config partition.
+# ============================================================================
+
+# Optional Wi-Fi (leave blank if using Ethernet / USB-Ethernet)
+WIFI_SSID=""
+WIFI_PASS=""
+
+# Your anonymous 16-digit OnionMint account key (no email required)
+ONIONMINT_ACCOUNT_KEY=""
+
+# Pool mode:
+#   lan_only  = Strict local Wi-Fi/LAN cluster (blocks all outbound WAN!)
+#   room      = Private 6-word Friend Room (Direct LAN first, route-pinned)
+#   public    = Share idle capacity with the public pool (70% contributor share)
+ONIONMINT_POOL_MODE="lan_only"
+
+# Execution engine:
+#   pipeline      = Layer-slicing across any number of heterogeneous devices (GPU/PC/Chromebook)
+#   tensor_worker = Megatron-LM Tensor Parallel worker (distributed-llama, LAN port 9999, zero local model files)
+#   tensor_root   = Tensor Parallel coordinator & OpenAI API (port 9990) for 2/4/8/16 power-of-two nodes
+ONIONMINT_EXEC_MODE="pipeline"
+
+# Tensor Parallel settings (used when ONIONMINT_EXEC_MODE="tensor_root")
+# Example for 8-node Chromebook stack (1 root + 7 workers):
+# ONIONMINT_TENSOR_WORKERS="10.0.0.102:9999 10.0.0.103:9999 10.0.0.104:9999 10.0.0.105:9999 10.0.0.106:9999 10.0.0.107:9999 10.0.0.108:9999"
+ONIONMINT_TENSOR_WORKERS=""
+ONIONMINT_TENSOR_MODEL="qwen3_30b_a3b_q40"
+ONIONMINT_TENSOR_PORT="9999"
+ONIONMINT_TENSOR_API_PORT="9990"
+
+# Optional 6-word Friend Room code (used when ONIONMINT_POOL_MODE="room")
+ONIONMINT_ROOM_CODE=""
+
+# Coordinator URL (defaults to https://onionmint.com; ignored in strict LAN-only mode)
+ONIONMINT_COORDINATOR_URL="https://onionmint.com"
+
+# Privacy firewall controls:
+#   1 = Fail-closed LAN-only firewall (drops all non-RFC1918 outbound traffic)
+#   0 = Allow HTTPS to coordinator/HuggingFace for model sync & Friend Room signaling
+ONIONMINT_LAN_ONLY="1"
+
+# Route coordinator signaling over local Tor SOCKS5 (127.0.0.1:9050)
+ONIONMINT_USE_TOR="0"
+
+# Closed-lid blade-server mode (1 = keep running with lid closed + blank screen)
+ONIONMINT_LID_IGNORE="1"
+
+# Safe maximum RAM share for bare-metal inference (default 90% => ~3.6 GB on 4 GB CB)
+ONIONMINT_MAX_RAM_PCT="90"
+
+# Optional custom device label shown in your Friend Room
+ONIONMINT_DEVICE_NAME=""
+
+# SSH is DISABLED by default for security. Only enable with an explicit public key.
+ENABLE_SSH="0"
+SSH_PUBKEY=""

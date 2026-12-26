@@ -1,0 +1,17 @@
+OnionMint (Open-Core Client, Worker & Bare-Metal OS)
+Copyright 2026 OnionMint (https://onionmint.com)
+
+This product includes or builds upon the following open-source projects:
+
+- distributed-llama (https://github.com/b4rtaz/distributed-llama)
+  Licensed under the MIT License. Compiled inside OnionMint OS for CPU Tensor Parallelism.
+
+- dynamic-engram-engine (https://github.com/marcin-titkin/dynamic-engram-engine)
+  Licensed under the Apache License 2.0. Compiled inside OnionMint OS and wrapped in
+  `onionmint/worker/engram_backend.py` using the verified `--native` AVX-VNNI path.
+
+- llama.cpp (https://github.com/ggml-org/llama.cpp)
+  Licensed under the MIT License.
+
+- whisper.cpp (https://github.com/ggml-org/whisper.cpp)
+  Licensed under the MIT License. Used by OnionMint Island for offline speech-to-text.

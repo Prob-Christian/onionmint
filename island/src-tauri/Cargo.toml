@@ -1,0 +1,28 @@
+[package]
+name = "onionmint-island"
+version = "0.7.0"
+description = "OnionMint Dynamic Island Desktop Companion (Windows 11 + macOS)"
+authors = ["OnionMint"]
+edition = "2021"
+
+[lib]
+name = "onionmint_island_lib"
+# The desktop binary links the Rust library directly. Avoid exporting the entire app as a DLL.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-shell = "2"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+base64 = "0.22"
+lopdf = "0.34"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
