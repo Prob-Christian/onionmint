@@ -37,6 +37,18 @@ The **hosted coordinator, billing, and public-pool payout rails** powering `onio
 
 ---
 
+## Measured Benchmarks (Real Hardware — Honest Numbers)
+
+All numbers below were measured directly on live OnionMint hardware (zero synthetic projections):
+
+| Workload / Setup | Model | Backend | Measured Speed | Notes |
+|---|---|---|---|---|
+| **12-thread x86_64 CPU** (hosted coordinator) | `Qwen3-30B-A3B` (`UD-IQ3_XXS.gguf`) | Native `llama.cpp` | **15.1–15.6 tok/s** (avg **15.3 tok/s**, `56–895 ms` prefill) | 3 consecutive runs, ~110 tokens/run |
+| **Home LAN Direct** (`localhost:11442` → `2× GTX 1070 8 GB` Pascal) | `Qwen3-30B-A3B` (`safetensors`, 48/48 layers, `14.8 GB` VRAM) | `TorchSafeTensorsStageBackend` | **1.0–1.3 tok/s** (`8.8 s` TTFT) | Direct LAN (`X-OnionMint-Local-Only: 1`, 0 bytes left LAN). Bottlenecked by Python/PyTorch on Pascal (no Tensor Cores); native GGUF is strongly preferred for speed. |
+| **OnionMint OS v0.2.2+ Bare-Metal USB** (16 GB x86_64 laptop) | Headless OS + Worker + `nftables` | Read-only SquashFS + tmpfs | **15,494 / 15,865 MB free RAM** (**97.7% usable**, `Swap: OFF`) | Connected over home Wi-Fi using in-browser zero-upload patched ISO; added +12.4 GB live pool RAM on boot. |
+
+---
+
 ## Quick Verification
 
 ```bash
