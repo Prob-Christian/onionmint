@@ -7892,9 +7892,11 @@ namespace ErgoGridTray
 
             try
             {
-                // Bind strictly to 127.0.0.1 on public WAN hubs so port 50052 is never exposed on public Wi-Fi,
-                // or 0.0.0.0 when talking to a local home LAN hub.
-                string bindHost = ShouldUseWanReverseTunnel(coordinatorUrl) ? "127.0.0.1" : "0.0.0.0";
+                // Bind 0.0.0.0 for LAN RPC pooling when on a private LAN/Friend Room (keeps 127.0.0.1 reachable
+                // for reverse tunnel AND lets Desktop GPUs + Laptop 3050 Ti + OnionMint OS Chromebox pool over LAN),
+                // or strictly 127.0.0.1 on public WAN hubs when no private LAN peer is active.
+                bool hasLanCluster = (poolMode == "room") || (localProxyServer != null && !String.IsNullOrWhiteSpace(localProxyServer.GetActiveDirectLanSummary()));
+                string bindHost = (!ShouldUseWanReverseTunnel(coordinatorUrl) || hasLanCluster) ? "0.0.0.0" : "127.0.0.1";
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = rpcExe;
                 psi.WorkingDirectory = Path.GetDirectoryName(rpcExe);

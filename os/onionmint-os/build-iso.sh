@@ -27,13 +27,15 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
     debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools ca-certificates git
 
-echo "[1b/7] Fetching distributed-llama (MIT) and dynamic-engram-engine (Apache-2.0) sources..."
+echo "[1b/7] Fetching distributed-llama (MIT), dynamic-engram-engine (Apache-2.0), and llama.cpp (MIT rpc-server) sources..."
 DLLAMA_SRC="$WORK_DIR/distributed-llama"
 ENGRAM_SRC="$WORK_DIR/dynamic-engram-engine"
+LLAMA_SRC="$WORK_DIR/llama.cpp"
 mkdir -p "$WORK_DIR"
-rm -rf "$DLLAMA_SRC" "$ENGRAM_SRC"
+rm -rf "$DLLAMA_SRC" "$ENGRAM_SRC" "$LLAMA_SRC"
 git clone --depth 1 https://github.com/b4rtaz/distributed-llama.git "$DLLAMA_SRC"
 git clone --depth 1 https://github.com/marcin-titkin/dynamic-engram-engine.git "$ENGRAM_SRC"
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_SRC"
 
 echo "[2/7] Preparing clean build workspace at $WORK_DIR..."
 rm -rf "$CHROOT" "$STAGING"
@@ -105,7 +107,7 @@ chmod 755 "$CHROOT/usr/local/sbin/onionmint-os-init.sh"
 echo "onionmint-node" > "$CHROOT/etc/hostname"
 
 # Bundle ALL OnionMint worker modules + minimal coordinator helpers & compile distributed-llama + dynamic-engram-engine inside Debian 12 chroot
-mkdir -p "$CHROOT/opt/onionmint-os/onionmint/worker" "$CHROOT/opt/onionmint-os/onionmint/coordinator" "$CHROOT/opt/onionmint-os/dllama" "$CHROOT/opt/onionmint-os/engram"
+mkdir -p "$CHROOT/opt/onionmint-os/onionmint/worker" "$CHROOT/opt/onionmint-os/onionmint/coordinator" "$CHROOT/opt/onionmint-os/dllama" "$CHROOT/opt/onionmint-os/engram" "$CHROOT/opt/onionmint-os/llama-cpp"
 touch "$CHROOT/opt/onionmint-os/onionmint/__init__.py" "$CHROOT/opt/onionmint-os/onionmint/worker/__init__.py" "$CHROOT/opt/onionmint-os/onionmint/coordinator/__init__.py"
 for f in "$REPO_ROOT"/onionmint/worker/*.py; do
     [ -f "$f" ] && cp "$f" "$CHROOT/opt/onionmint-os/onionmint/worker/$(basename "$f")"
@@ -117,6 +119,7 @@ for f in diagnostics.py sharder.py; do
 done
 cp -a "$DLLAMA_SRC" "$CHROOT/tmp/dllama-build"
 cp -a "$ENGRAM_SRC" "$CHROOT/tmp/engram-build"
+cp -a "$LLAMA_SRC" "$CHROOT/tmp/llama-build"
 chroot "$CHROOT" /bin/bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -137,14 +140,25 @@ install -m 755 dllama-api /usr/local/bin/dllama-api-avx2
 
 # Build 3: dynamic-engram-engine (Apache-2.0, AVX-VNNI edge CPU engine for Intel N100 / 12th-gen+ / Zen 5)
 cd /tmp/engram-build
-sed -i 's/-march=gracemont/-march=alderlake/g' CMakeLists.txt
+sed -i "s/-march=gracemont/-march=alderlake/g" CMakeLists.txt
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build build --target dynamic_engram_cli -j"$(nproc)"
 install -m 755 build/dynamic_engram_cli /usr/local/bin/dynamic_engram_cli
 [ -f LICENSE ] && cp LICENSE /opt/onionmint-os/engram/LICENSE
 
+# Build 4: llama.cpp native C++ ggml-rpc-server (MIT — exposes bare-metal RAM on LAN :50052 to GPU clusters!)
+cd /tmp/llama-build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_RPC=ON -DBUILD_SHARED_LIBS=OFF \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=OFF -DGGML_SSE42=ON >/dev/null
+cmake --build build --target ggml-rpc-server -j"$(nproc)"
+RPC_BIN="$(find build -maxdepth 4 -type f \( -name ggml-rpc-server -o -name rpc-server \) | head -n1)"
+test -n "$RPC_BIN" && install -m 755 "$RPC_BIN" /usr/local/bin/rpc-server && ln -sf /usr/local/bin/rpc-server /usr/local/bin/ggml-rpc-server
+[ -f LICENSE ] && cp LICENSE /opt/onionmint-os/llama-cpp/LICENSE
+
 cd /
-rm -rf /tmp/dllama-build /tmp/engram-build
+rm -rf /tmp/dllama-build /tmp/engram-build /tmp/llama-build
 apt-get purge -y -qq g++ make cmake
 apt-get autoremove -y -qq
 apt-get clean
@@ -153,9 +167,10 @@ rm -rf /var/lib/apt/lists/*
 
 # Enable OnionMint headless worker service, verify Python worker imports in-chroot & regenerate initramfs
 chroot "$CHROOT" /bin/bash -euo pipefail -c '
-PYTHONPATH=/opt/onionmint-os python3 -c "import websockets, numpy, httpx, socks, cryptography, onionmint.worker.pipeline_stage, onionmint.worker.agent, onionmint.worker.engram_backend; print(\"CHROOT_IMPORT_OK\")"
+PYTHONPATH=/opt/onionmint-os python3 -c "import websockets, numpy, httpx, socks, cryptography, onionmint.worker.pipeline_stage, onionmint.worker.agent, onionmint.worker.engram_backend, onionmint.worker.llama_rpc_cluster; print(\"CHROOT_IMPORT_OK\")"
 PYTHONPATH=/opt/onionmint-os python3 /opt/onionmint-os/onionmint/worker/pipeline_stage.py --help >/dev/null
 test -x /usr/local/bin/dynamic_engram_cli
+test -x /usr/local/bin/rpc-server
 systemctl enable onionmint-os-worker.service
 update-initramfs -u -k all
 '

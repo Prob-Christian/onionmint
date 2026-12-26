@@ -294,10 +294,11 @@ print_status_banner() {
 
     cat <<EOF
 ========================================================================
-  OnionMint OS v0.2.3 — Headless Amnesic AI Compute Appliance (RAM-Only)
+  OnionMint OS v0.3.0 — Headless Amnesic AI Compute Appliance (RAM-Only)
 ========================================================================
   Hardware RAM : ${avail_mb} MB available / ${total_mb} MB total (Swap: OFF)
   LAN Address  : ${lan_ip}
+  RPC Backend  : $([ -x /usr/local/bin/rpc-server ] && echo "llama.cpp rpc-server LIVE on ${lan_ip%%/*}:50052 (LAN-only)" || echo "unavailable")
   Pool / Engine: ${ONIONMINT_POOL_MODE} / ${ONIONMINT_EXEC_MODE}
   Firewall     : ${fw_label}
   Lid Policy   : $([ "$ONIONMINT_LID_IGNORE" = "1" ] && echo "CLOSED-LID BLADE MODE (ignore sleep)" || echo "Standard")
@@ -317,6 +318,12 @@ main() {
     if [ "$ONIONMINT_USE_TOR" = "1" ] && [ "$ONIONMINT_LAN_ONLY" != "1" ]; then
         systemctl start tor 2>/dev/null || true
         export ONIONMINT_TOR_SOCKS5="127.0.0.1:9050"
+    fi
+
+    # Start native C++ llama.cpp rpc-server in the background (strictly RFC1918 LAN-only via nftables :50052)
+    # Allows Desktop/Laptop GPUs to pool this machine's bare-metal RAM via `llama-server --rpc <LAN-IP>:50052`
+    if [ -x /usr/local/bin/rpc-server ]; then
+        /usr/local/bin/rpc-server --host 0.0.0.0 --port 50052 --cache >/run/onionmint/rpc-server.log 2>&1 &
     fi
 
     print_status_banner
