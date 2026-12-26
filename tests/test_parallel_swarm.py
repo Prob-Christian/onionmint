@@ -62,7 +62,8 @@ def test_row_split_and_speculative_draft_command():
         parallel_slots=4,
     )
     assert "--split-mode" in cmd and "row" in cmd
-    assert "--model-draft" in cmd and "D:/models/Qwen3-0.6B-Q8_0.gguf" in cmd
+    assert "--spec-draft-model" in cmd and "D:/models/Qwen3-0.6B-Q8_0.gguf" in cmd
+    assert "--spec-draft-n-max" in cmd and "8" in cmd
     assert "-np" in cmd and "4" in cmd
 
 

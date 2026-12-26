@@ -146,15 +146,17 @@ cmake --build build --target dynamic_engram_cli -j"$(nproc)"
 install -m 755 build/dynamic_engram_cli /usr/local/bin/dynamic_engram_cli
 [ -f LICENSE ] && cp LICENSE /opt/onionmint-os/engram/LICENSE
 
-# Build 4: llama.cpp native C++ ggml-rpc-server (MIT — exposes bare-metal RAM on LAN :50052 to GPU clusters!)
+# Build 4: llama.cpp native C++ ggml-rpc-server + llama-server (MIT — LAN RAM pooling + zero-download GGUF CPU inference)
 cd /tmp/llama-build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_RPC=ON -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_RPC=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=OFF -DGGML_SSE42=ON >/dev/null
-cmake --build build --target ggml-rpc-server -j"$(nproc)"
+cmake --build build --target ggml-rpc-server llama-server -j"$(nproc)"
 RPC_BIN="$(find build -maxdepth 4 -type f \( -name ggml-rpc-server -o -name rpc-server \) | head -n1)"
+SRV_BIN="$(find build -maxdepth 4 -type f -name llama-server | head -n1)"
 test -n "$RPC_BIN" && install -m 755 "$RPC_BIN" /usr/local/bin/rpc-server && ln -sf /usr/local/bin/rpc-server /usr/local/bin/ggml-rpc-server
+test -n "$SRV_BIN" && install -m 755 "$SRV_BIN" /usr/local/bin/llama-server
 [ -f LICENSE ] && cp LICENSE /opt/onionmint-os/llama-cpp/LICENSE
 
 cd /
@@ -171,6 +173,7 @@ PYTHONPATH=/opt/onionmint-os python3 -c "import websockets, numpy, httpx, socks,
 PYTHONPATH=/opt/onionmint-os python3 /opt/onionmint-os/onionmint/worker/pipeline_stage.py --help >/dev/null
 test -x /usr/local/bin/dynamic_engram_cli
 test -x /usr/local/bin/rpc-server
+test -x /usr/local/bin/llama-server
 systemctl enable onionmint-os-worker.service
 update-initramfs -u -k all
 '

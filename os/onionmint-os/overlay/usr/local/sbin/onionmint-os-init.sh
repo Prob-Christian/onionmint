@@ -294,16 +294,16 @@ print_status_banner() {
 
     cat <<EOF
 ========================================================================
-  OnionMint OS v0.3.0 — Headless Amnesic AI Compute Appliance (RAM-Only)
+  OnionMint OS v0.3.1 — Headless Amnesic AI Compute Appliance (RAM-Only)
 ========================================================================
   Hardware RAM : ${avail_mb} MB available / ${total_mb} MB total (Swap: OFF)
   LAN Address  : ${lan_ip}
-  RPC Backend  : $([ -x /usr/local/bin/rpc-server ] && echo "llama.cpp rpc-server LIVE on ${lan_ip%%/*}:50052 (LAN-only)" || echo "unavailable")
+  RPC Backend  : $([ "${RPC_LIVE:-0}" = "1" ] && echo "llama.cpp rpc-server LIVE on ${lan_ip%%/*}:50052 (LAN-only)" || echo "standby (see /run/onionmint/rpc-server.log)")
   Pool / Engine: ${ONIONMINT_POOL_MODE} / ${ONIONMINT_EXEC_MODE}
   Firewall     : ${fw_label}
   Lid Policy   : $([ "$ONIONMINT_LID_IGNORE" = "1" ] && echo "CLOSED-LID BLADE MODE (ignore sleep)" || echo "Standard")
   Config Source: ${CONFIG_SOURCE}
-  Storage      : Read-only SquashFS + Volatile tmpfs (unplug = zero trace)
+  Storage      : Read-only SquashFS + 75% RAM tmpfs model cache (unplug = zero trace)
 ========================================================================
 EOF
 }
@@ -322,8 +322,17 @@ main() {
 
     # Start native C++ llama.cpp rpc-server in the background (strictly RFC1918 LAN-only via nftables :50052)
     # Allows Desktop/Laptop GPUs to pool this machine's bare-metal RAM via `llama-server --rpc <LAN-IP>:50052`
+    RPC_LIVE="0"
     if [ -x /usr/local/bin/rpc-server ]; then
-        /usr/local/bin/rpc-server --host 0.0.0.0 --port 50052 --cache >/run/onionmint/rpc-server.log 2>&1 &
+        HOME="$RUN_DIR" XDG_CACHE_HOME="$RUN_DIR" \
+            /usr/local/bin/rpc-server --host 0.0.0.0 --port 50052 >/run/onionmint/rpc-server.log 2>&1 &
+        for _ in 1 2 3 4 5 6; do
+            if grep -qi ':C384 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+                RPC_LIVE="1"
+                break
+            fi
+            sleep 0.3
+        done
     fi
 
     print_status_banner
@@ -448,6 +457,12 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 11490), H).serve_forever()
 
     if [ -f "$worker_py" ] && [ -n "$ONIONMINT_ACCOUNT_KEY" ]; then
         export PYTHONPATH="/opt/onionmint-os"
+        # Mount a dedicated 75%-RAM volatile tmpfs for model weights (/run defaults to only 10% RAM on Debian)
+        local model_tmpfs="/var/cache/onionmint-models"
+        mkdir -p "$model_tmpfs"
+        if ! mountpoint -q "$model_tmpfs" 2>/dev/null; then
+            mount -t tmpfs -o size=75%,mode=0700 tmpfs "$model_tmpfs" 2>/dev/null || true
+        fi
         local args=(
             "-u" "$worker_py"
             "--url" "$ONIONMINT_COORDINATOR_URL"
@@ -459,7 +474,8 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 11490), H).serve_forever()
             "--standby-idle"
             "--no-gamer-auto-pause"
             "--primary-port" "11490"
-            "--cache-dir" "/run/onionmint/models"
+            "--cache-dir" "$model_tmpfs"
+            "--min-free-gb" "0.5"
         )
         if [ "$ONIONMINT_POOL_MODE" = "room" ] && [ -n "$ONIONMINT_ROOM_CODE" ]; then
             args+=("--room-code" "$ONIONMINT_ROOM_CODE")
@@ -470,7 +486,6 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 11490), H).serve_forever()
         if [ -n "$ONIONMINT_DEVICE_NAME" ]; then
             args+=("--name" "$ONIONMINT_DEVICE_NAME")
         fi
-        mkdir -p /run/onionmint/models
         exec python3 "${args[@]}"
     fi
 

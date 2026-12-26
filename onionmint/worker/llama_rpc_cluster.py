@@ -224,7 +224,7 @@ def build_llama_rpc_command(
     if threads and int(threads) > 0:
         cmd.extend(["-t", str(int(threads))])
     if draft_model_path:
-        cmd.extend(["--model-draft", str(draft_model_path), "-ngld", "99", "--draft-max", str(max(2, int(draft_max)))])
+        cmd.extend(["--spec-draft-model", str(draft_model_path), "--spec-draft-ngl", "99", "--spec-draft-n-max", str(max(2, int(draft_max)))])
     clean_peers = [p.strip() for p in rpc_peers if p.strip()]
     if clean_peers:
         cmd.extend(["--rpc", ",".join(clean_peers)])

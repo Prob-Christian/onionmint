@@ -183,6 +183,7 @@ def stream_single_node(
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         "Authorization": f"Bearer {node.api_key or 'onionmint'}",
+        "X-OnionMint-Lan-Auth": "lan-public",
     }
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     t0 = time.perf_counter()
@@ -362,6 +363,12 @@ SWARM_DEMO_HTML = r"""<!doctype html>
   .pane-head small{display:block;font:11px/1.4 var(--mono);color:var(--muted);margin-top:2px}
   .tps{font:700 18px/1 var(--mono);color:var(--mint);white-space:nowrap;text-align:right}
   .tps span{display:block;font-size:10px;color:var(--muted);margin-top:3px;font-weight:400}
+  .pill{display:inline-flex;align-items:center;gap:6px;margin-top:6px;padding:3px 8px;border-radius:999px;font:700 10.5px/1 var(--mono);letter-spacing:.03em;border:1px solid var(--line);background:#171b1f;color:var(--muted)}
+  .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--muted)}
+  .pill.is-online{border-color:#2e6650;background:#0d2119;color:var(--mint)}
+  .pill.is-online::before{background:var(--mint);box-shadow:0 0 8px var(--mint)}
+  .pill.is-offline{border-color:#5a3b1b;background:#21170c;color:var(--warn)}
+  .pill.is-offline::before{background:var(--warn)}
   .pane-out{flex:1;padding:14px 16px;font:12.5px/1.55 var(--mono);color:#d7e2dc;white-space:pre-wrap;overflow:auto;max-height:460px;word-break:break-word}
   .status-line{font:12px var(--mono);color:var(--muted)}
   .game-box{display:none;background:var(--card);border:1px solid var(--mint2);border-radius:14px;padding:14px;gap:10px}
@@ -414,21 +421,21 @@ SWARM_DEMO_HTML = r"""<!doctype html>
   <section class="grid">
     <article class="pane">
       <div class="pane-head">
-        <div><h2>Desktop · 3× GTX 1070/1070 Ti</h2><small id="roleDesktop">Lead Engineer (Qwen3-Coder-30B-A3B)</small></div>
+        <div><h2>Desktop · 3× GTX 1070/1070 Ti</h2><small id="roleDesktop">Lead Engineer (Qwen3-Coder-30B-A3B)</small><span class="pill" id="pillDesktop">CHECKING…</span></div>
         <div class="tps"><span id="tpsDesktop">0.0</span><span>tok/s</span></div>
       </div>
       <div class="pane-out" id="outDesktop">Waiting for launch…</div>
     </article>
     <article class="pane">
       <div class="pane-head">
-        <div><h2>Laptop · RTX 3050 Ti (4 GB)</h2><small id="roleLaptop">Product & UX Lead (Qwen3-4B)</small></div>
+        <div><h2>Laptop · RTX 3050 Ti (4 GB)</h2><small id="roleLaptop">Product & UX Lead (Qwen3-4B)</small><span class="pill" id="pillLaptop">CHECKING…</span></div>
         <div class="tps"><span id="tpsLaptop">0.0</span><span>tok/s</span></div>
       </div>
       <div class="pane-out" id="outLaptop">Waiting for launch…</div>
     </article>
     <article class="pane">
       <div class="pane-head">
-        <div><h2>Chromebox · OnionMint OS USB</h2><small id="roleChromebox">QA & Security Auditor (1.5B–3B)</small></div>
+        <div><h2>Chromebox · OnionMint OS USB</h2><small id="roleChromebox">QA & Security Auditor (1.5B–3B)</small><span class="pill" id="pillChromebox">CHECKING…</span></div>
         <div class="tps"><span id="tpsChromebox">0.0</span><span>tok/s</span></div>
       </div>
       <div class="pane-out" id="outChromebox">Waiting for launch…</div>
@@ -467,6 +474,46 @@ function updateTotal(){
   const sum = liveRates.desktop + liveRates.laptop + liveRates.chromebox;
   $('#totalTps').textContent = sum.toFixed(1);
 }
+
+async function refreshNodeHealth(){
+  const targets = {
+    desktop: $('#urlDesktop').value.trim(),
+    laptop: $('#urlLaptop').value.trim(),
+    chromebox: $('#urlChromebox').value.trim(),
+  };
+  try {
+    const resp = await fetch('/api/swarm/ping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targets }),
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    let onlineCount = 0;
+    ['desktop', 'laptop', 'chromebox'].forEach(slot => {
+      const info = data[slot] || {};
+      const cap = slot[0].toUpperCase() + slot.slice(1);
+      const pill = $('#pill' + cap);
+      if (info.online) {
+        onlineCount++;
+        pill.className = 'pill is-online';
+        const mod = info.model ? ` · ${info.model}` : '';
+        pill.textContent = `ONLINE (${info.latency_ms}ms)${mod}`;
+      } else {
+        pill.className = 'pill is-offline';
+        pill.textContent = 'WAITING / OFFLINE';
+      }
+    });
+    if (!$('#runBtn').disabled) {
+      $('#swarmStatus').textContent = `${onlineCount}/3 machines online. Click "Fire All 3 Machines Simultaneously" to test live parallel throughput.`;
+    }
+  } catch {}
+}
+['#urlDesktop', '#urlLaptop', '#urlChromebox'].forEach(sel => {
+  $(sel).addEventListener('change', refreshNodeHealth);
+});
+refreshNodeHealth();
+setInterval(refreshNodeHealth, 5000);
 
 $('#runBtn').addEventListener('click', async () => {
   const btn = $('#runBtn');
@@ -592,11 +639,68 @@ def build_swarm_web_server(
             self.send_error(404)
 
         def do_POST(self) -> None:
-            if self.path.split("?", 1)[0] != "/api/swarm/run":
-                self.send_error(404)
-                return
+            path = self.path.split("?", 1)[0]
             ln = int(self.headers.get("Content-Length") or "0")
             body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+            if path == "/api/swarm/ping":
+                targets = body.get("targets") or {}
+                out: dict[str, dict[str, Any]] = {}
+
+                def _probe(slot: str, url: str) -> tuple[str, dict[str, Any]]:
+                    base = str(url or "").strip().rstrip("/")
+                    if not base:
+                        return slot, {"online": False}
+                    t0 = time.perf_counter()
+                    try:
+                        req = urllib.request.Request(f"{base}/health", method="GET")
+                        health_data: dict[str, Any] = {}
+                        with urllib.request.urlopen(req, timeout=1.5) as r:
+                            ok = 200 <= r.status < 300
+                            try:
+                                parsed_h = json.loads(r.read().decode("utf-8", errors="replace"))
+                                if isinstance(parsed_h, dict):
+                                    health_data = parsed_h
+                            except Exception:
+                                pass
+                        ms = int((time.perf_counter() - t0) * 1000)
+                        model_name = ""
+                        if ok:
+                            try:
+                                mreq = urllib.request.Request(
+                                    f"{base}/v1/models",
+                                    headers={"X-OnionMint-Lan-Auth": "lan-public"},
+                                    method="GET",
+                                )
+                                with urllib.request.urlopen(mreq, timeout=1.2) as mr:
+                                    mdata = json.loads(mr.read().decode("utf-8", errors="replace"))
+                                    items = mdata.get("data") or mdata.get("models") or []
+                                    if items and isinstance(items[0], dict):
+                                        raw_id = str(items[0].get("id") or items[0].get("name") or "")
+                                        model_name = raw_id.replace("\\", "/").rsplit("/", 1)[-1]
+                            except Exception:
+                                pass
+                            if not model_name and health_data.get("node_name"):
+                                model_name = "standby (no model loaded)" if health_data.get("ready") is False else str(health_data.get("active_model") or health_data.get("node_name"))
+                        return slot, {"online": ok, "latency_ms": ms, "model": model_name}
+                    except Exception:
+                        return slot, {"online": False}
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futs = [pool.submit(_probe, k, v) for k, v in targets.items()]
+                    for fut in as_completed(futs):
+                        slot, info = fut.result()
+                        out[slot] = info
+                payload = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if path != "/api/swarm/run":
+                self.send_error(404)
+                return
             custom_goal = str(body.get("custom_goal") or "").strip()
             preset_key = str(body.get("preset") or "playable-game").strip()
             tasks = build_custom_swarm_tasks(custom_goal) if custom_goal else SWARM_PRESETS.get(preset_key, SWARM_PRESETS["playable-game"])["tasks"]
@@ -641,7 +745,15 @@ def build_swarm_web_server(
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-    return http.server.ThreadingHTTPServer((host, int(port)), SwarmWebHandler)
+    class _QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            import sys
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                return
+            super().handle_error(request, client_address)
+
+    return _QuietThreadingHTTPServer((host, int(port)), SwarmWebHandler)
 
 
 def main() -> int:
@@ -651,11 +763,11 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=11495)
     parser.add_argument("--preset", choices=sorted(SWARM_PRESETS.keys()), default="playable-game")
     parser.add_argument("--goal", default="", help="Custom goal to split across all 3 machines")
-    parser.add_argument("--desktop", default="http://10.0.0.212:11490")
-    parser.add_argument("--desktop-model", default="qwen3-coder-30b-a3b")
+    parser.add_argument("--desktop", default="http://10.0.0.212:11492")
+    parser.add_argument("--desktop-model", default="Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf")
     parser.add_argument("--laptop", default="http://127.0.0.1:11491")
-    parser.add_argument("--laptop-model", default="qwen3-4b-2507")
-    parser.add_argument("--chromebox", default="http://10.0.0.71:11490")
+    parser.add_argument("--laptop-model", default="Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
+    parser.add_argument("--chromebox", default="http://10.0.0.16:11490")
     parser.add_argument("--chromebox-model", default="instant-1.5b")
     args = parser.parse_args()
 
