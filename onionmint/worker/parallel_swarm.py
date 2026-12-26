@@ -127,12 +127,36 @@ SWARM_PRESETS: dict[str, dict[str, Any]] = {
 def build_custom_swarm_tasks(goal: str) -> dict[str, dict[str, Any]]:
     """Split any custom user prompt into 3 parallel specialist tracks."""
     clean = str(goal or "").strip() or "Build a local-first developer utility"
+    low = clean.lower()
+    is_web_or_3d = any(
+        kw in low
+        for kw in ("site", "website", "webpage", "web app", "html", "3d", "game", "canvas", "model", "visualizer", "dashboard", "animation", "page", "app")
+    )
+    if is_web_or_3d:
+        desktop_sys = (
+            "You are a senior creative web/WebGL engineer. Output ONLY one complete, self-contained single-file HTML document "
+            "inside a single ```html ... ``` fenced block. Rules: "
+            "(1) NEVER use bare ES imports like `import * as THREE from 'three'` and NEVER reference external .glb/.gltf/.obj/image files. "
+            "(2) For 3D models/scenes, load classic UMD Three.js via `<script src=\"https://unpkg.com/three@0.146.0/build/three.min.js\"></script>` "
+            "and construct the ENTIRE 3D model procedurally out of Three.js primitives (SphereGeometry, ConeGeometry, CylinderGeometry, TorusGeometry, BoxGeometry, etc.) "
+            "with studio lighting, vibrant materials, smooth idle animation, and mouse-drag orbit rotation so it renders visibly on frame 1. "
+            "(3) Keep it crisp (~140-200 lines) and ALWAYS close cleanly with </script></body></html>. /no_think"
+        )
+        desktop_prompt = (
+            f"Build a complete, interactive, immediately visible single-file HTML site for: {clean}. "
+            "Construct any 3D subject procedurally using Three.js primitives (no external asset files), with drag-to-rotate controls and clean dark UI HUD."
+        )
+        desktop_max = 3200
+    else:
+        desktop_sys = "You are a principal engineer. Deliver the core technical solution or working code concisely. /no_think"
+        desktop_prompt = f"Primary engineering deliverable for: {clean}"
+        desktop_max = 1800
     return {
         "desktop": {
             "role": "Lead Engineer (30B MoE)",
-            "system": "You are a principal engineer. Deliver the core technical solution or working code concisely. /no_think",
-            "prompt": f"Primary engineering deliverable for: {clean}",
-            "max_tokens": 700,
+            "system": desktop_sys,
+            "prompt": desktop_prompt,
+            "max_tokens": desktop_max,
         },
         "laptop": {
             "role": "Product & UX Strategist (4B GPU)",
@@ -142,9 +166,9 @@ def build_custom_swarm_tasks(goal: str) -> dict[str, dict[str, Any]]:
         },
         "chromebox": {
             "role": "QA & Security Reviewer (1.5B–3B USB)",
-            "system": "You are a pragmatic QA & security auditor. Short bullets only. /no_think",
-            "prompt": f"List the top 5 edge cases, failure modes, and verification checks for: {clean}",
-            "max_tokens": 240,
+            "system": "You are a pragmatic QA & security auditor. 4 short bullets only. /no_think",
+            "prompt": f"List the top 4 edge cases and verification checks for: {clean}",
+            "max_tokens": 110,
         },
     }
 
@@ -410,7 +434,7 @@ SWARM_DEMO_HTML = r"""<!doctype html>
       <button class="btn" data-preset="startup-in-10s">2. Encrypted Local App + Pitch</button>
       <button class="btn" data-preset="rust-ringbuf">3. Lock-Free Rust Ring Buffer</button>
       <button class="btn primary" id="runBtn">Fire All 3 Machines Simultaneously</button>
-      <button class="btn" id="playGameBtn" style="display:none">Play Generated HTML5 Game</button>
+      <button class="btn" id="playGameBtn" style="display:none">Play Generated HTML5 Game / Preview</button>
     </div>
     <div class="prompt-row">
       <input id="customGoal" placeholder="Optional custom prompt (leave blank to run selected showstopper preset above)">
@@ -458,13 +482,13 @@ SWARM_DEMO_HTML = r"""<!doctype html>
 
   <section class="game-box" id="gameBox">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <strong style="font-family:var(--mono);color:var(--mint)">LIVE GENERATED HTML5 GAME (CLICK INSIDE CANVAS FOR WASD / ARROWS / SPACE)</strong>
+      <strong style="font-family:var(--mono);color:var(--mint)">LIVE GENERATED SITE / GAME PREVIEW (CLICK INSIDE FOR CONTROLS)</strong>
       <div style="display:flex;gap:8px">
         <button class="btn" id="openTabGameBtn">Open Fullscreen Tab</button>
         <button class="btn" id="closeGameBtn">Close</button>
       </div>
     </div>
-    <iframe id="gameFrame" sandbox="allow-scripts allow-pointer-lock" tabindex="0"></iframe>
+    <iframe id="gameFrame" sandbox="allow-scripts allow-same-origin allow-pointer-lock" tabindex="0"></iframe>
   </section>
 </div>
 <script>
