@@ -7563,7 +7563,7 @@ class VisionLanguageStageBackend(BaseStageBackend):
 
         # PyTorch/Transformers fallback OpenAI chat path
         messages = payload.get("messages") or []
-        max_tokens = max(1, min(2048, int(payload.get("max_tokens") or 256)))
+        max_tokens = max(1, min(8192, int(payload.get("max_tokens") or 256)))
         temperature = float(payload.get("temperature") if payload.get("temperature") is not None else 0.7)
         top_p = float(payload.get("top_p") if payload.get("top_p") is not None else 0.9)
         req_id = f"pt_{secrets.token_hex(8)}"
@@ -7765,7 +7765,7 @@ class VisionLanguageStageBackend(BaseStageBackend):
             messages = req.get("messages")
             if not isinstance(messages, list) or not messages:
                 raise RuntimeError("llama-server VLM backend requires messages for prefill (token-ID replay unsupported).")
-            max_tokens = max(1, min(2048, int(req.get("max_tokens") or os.environ.get("ONIONMINT_WAN_MAX_TOKENS", 512))))
+            max_tokens = max(1, min(8192, int(req.get("max_tokens") or os.environ.get("ONIONMINT_WAN_MAX_TOKENS", 512))))
             txt_parts: list[str] = []
             for m in messages:
                 if not isinstance(m, dict):
@@ -10036,7 +10036,7 @@ class DirectLanInferenceServer:
                 if not isinstance(messages, list) or not messages:
                     self._send_json(400, {"error": "messages list is required"})
                     return
-                max_tokens = max(1, min(2048, int(body.get("max_tokens") or 256)))
+                max_tokens = max(1, min(8192, int(body.get("max_tokens") or 256)))
                 temperature = float(body.get("temperature") if body.get("temperature") is not None else 0.7)
                 top_p = float(body.get("top_p") if body.get("top_p") is not None else 0.9)
                 stream = bool(body.get("stream", False))
