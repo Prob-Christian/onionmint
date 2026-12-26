@@ -53,6 +53,30 @@ PRESET_MODELS: dict[str, dict[str, str]] = {
         "url": "https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf",
         "size_hint": "30.3 GB",
     },
+    "qwen3-coder-30b-a3b-q4": {
+        "hf_repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        "hf_file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+        "size_hint": "17.3 GB",
+    },
+    "qwen3-4b-2507": {
+        "hf_repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        "hf_file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "size_hint": "2.5 GB",
+    },
+    "qwen3-0.6b-draft": {
+        "hf_repo": "unsloth/Qwen3-0.6B-GGUF",
+        "hf_file": "Qwen3-0.6B-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
+        "size_hint": "0.64 GB",
+    },
+    "qwen2.5-1.5b-chromebox": {
+        "hf_repo": "bartowski/Qwen2.5-1.5B-Instruct-GGUF",
+        "hf_file": "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        "url": "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        "size_hint": "1.0 GB",
+    },
     "flagship-35b-moe": {
         "hf_repo": "unsloth/Qwen3-30B-A3B-GGUF",
         "hf_file": "Qwen3-30B-A3B-UD-IQ3_XXS.gguf",
@@ -167,8 +191,11 @@ def build_llama_rpc_command(
     threads: int | None = None,
     flash_attn: bool = True,
     split_mode: str = "layer",
+    draft_model_path: str | Path | None = None,
+    draft_max: int = 8,
+    parallel_slots: int = 1,
 ) -> list[str]:
-    """Construct the native C++ llama-server --rpc command for multi-machine pooling."""
+    """Construct the native C++ llama-server command for row-split multi-GPU, speculative decoding, or LAN RPC pooling."""
     cmd = [
         str(llama_server_bin),
         "-m",
@@ -190,10 +217,14 @@ def build_llama_rpc_command(
         "--slot-prompt-similarity",
         "0.0",
     ]
+    if parallel_slots and int(parallel_slots) > 1:
+        cmd.extend(["-np", str(int(parallel_slots))])
     if flash_attn:
         cmd.extend(["-fa", "on"])
     if threads and int(threads) > 0:
         cmd.extend(["-t", str(int(threads))])
+    if draft_model_path:
+        cmd.extend(["--model-draft", str(draft_model_path), "-ngld", "99", "--draft-max", str(max(2, int(draft_max)))])
     clean_peers = [p.strip() for p in rpc_peers if p.strip()]
     if clean_peers:
         cmd.extend(["--rpc", ",".join(clean_peers)])
@@ -270,6 +301,10 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=11490)
     parser.add_argument("--ctx-size", type=int, default=8192)
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--split-mode", choices=["layer", "row", "none"], default="layer", help="Use 'row' for 3x multi-GPU Tensor Parallel speed on a single desktop")
+    parser.add_argument("--draft-model", default="", help="Optional small GGUF draft model for zero-loss speculative decoding (e.g. Qwen3-0.6B-Q8_0.gguf)")
+    parser.add_argument("--draft-max", type=int, default=8)
+    parser.add_argument("--parallel-slots", type=int, default=1, help="Concurrent request batching slots (-np)")
     parser.add_argument("--bench", action="store_true", help="Run 3-trial tok/s benchmark against a running server or started cluster")
     parser.add_argument("--bench-url", default="", help="Benchmark an already-running OpenAI server URL instead of spawning llama-server")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved RPC peers and llama-server command without starting")
@@ -298,6 +333,10 @@ def main() -> int:
             port=args.port,
             ctx_size=args.ctx_size,
             threads=args.threads or None,
+            split_mode=args.split_mode,
+            draft_model_path=args.draft_model or None,
+            draft_max=args.draft_max,
+            parallel_slots=args.parallel_slots,
         )
         print(json.dumps({"llama_bin": llama_bin, "validated_peers": validated_peers, "live_peers": live_peers, "cmd": cmd}, indent=2))
         return 0
@@ -317,6 +356,10 @@ def main() -> int:
         port=args.port,
         ctx_size=args.ctx_size,
         threads=args.threads or None,
+        split_mode=args.split_mode,
+        draft_model_path=args.draft_model or None,
+        draft_max=args.draft_max,
+        parallel_slots=args.parallel_slots,
     )
     print(f"[onionmint-rpc] Starting native C++ llama.cpp cluster ({len(live_peers)} live RPC peers): {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd)
