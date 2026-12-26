@@ -55,9 +55,9 @@ SWARM_PRESETS: dict[str, dict[str, Any]] = {
         "tasks": {
             "desktop": {
                 "role": "Lead Game Engineer (30B MoE)",
-                "system": "You are a senior HTML5 Canvas game engineer. Output a complete, self-contained, immediately playable single-file HTML5 game inside a single ```html ... ``` fenced block. No external assets. Crisp neon mint (#9ef6c6) on obsidian (#090a0c) CRT aesthetic, keyboard arrows/WASD + Spacebar shooting, score, waves, game-over restart. /no_think",
-                "prompt": "Build a complete playable retro neon space-shooter game called ONION DEFENDER in one self-contained HTML file with Canvas 2D, smooth player ship controls (WASD/Arrows + Space), enemy waves, particle explosions, score HUD, and instant restart on R/Enter.",
-                "max_tokens": 900,
+                "system": "You are a senior HTML5 Canvas game engineer. Output ONLY a complete, compact (~110-150 lines), immediately playable single-file HTML5 game inside one ```html ... ``` fenced block. No external assets, no prose outside the code block. Crisp neon mint (#9ef6c6) on obsidian (#090a0c) arcade aesthetic, WASD/Arrows + Spacebar shooting (preventDefault on Arrow/Space), auto-start or click/Space to start, enemy waves, particle explosions, score HUD, instant restart on R/Enter, and ALWAYS finish cleanly with </script></body></html>. /no_think",
+                "prompt": "Build a complete playable retro neon space-shooter game called ONION DEFENDER in one compact self-contained HTML file (under 150 lines) with Canvas 2D (800x480), smooth ship movement (WASD/Arrows + Space to shoot), enemy waves, particle explosions, score/lives HUD, and instant restart on R or Enter.",
+                "max_tokens": 3200,
             },
             "laptop": {
                 "role": "Product & Launch Writer (4B GPU)",
@@ -67,9 +67,9 @@ SWARM_PRESETS: dict[str, dict[str, Any]] = {
             },
             "chromebox": {
                 "role": "QA & Edge-Case Auditor (1.5B–3B Bare-Metal USB)",
-                "system": "You are a ruthless QA engineer. Output concise bullet points only. /no_think",
-                "prompt": "Write a tight 6-point QA & edge-case test checklist for an HTML5 Canvas space-shooter (ONION DEFENDER): focus on keyboard focus/scroll locking, delta-time frame-rate independence, hitbox fairness, collision memory leaks, and clean restart state reset.",
-                "max_tokens": 260,
+                "system": "You are a ruthless QA engineer. Output 4 short bullet points only. /no_think",
+                "prompt": "Write 4 short QA test bullets for an HTML5 Canvas space-shooter (ONION DEFENDER): keyboard scroll-locking, hitbox fairness, collision cleanup, and restart reset.",
+                "max_tokens": 110,
             },
         },
     },
@@ -79,9 +79,9 @@ SWARM_PRESETS: dict[str, dict[str, Any]] = {
         "tasks": {
             "desktop": {
                 "role": "Systems Architect (30B MoE)",
-                "system": "You are a principal full-stack engineer. Write clean, zero-dependency code. /no_think",
-                "prompt": "Write a complete, single-file local-only encrypted scratchpad web app in pure HTML+JS using Web Crypto API (AES-GCM with PBKDF2 passphrase) so notes never leave the browser. Wrap the code in ```html ... ```.",
-                "max_tokens": 800,
+                "system": "You are a principal full-stack engineer. Write clean, compact, zero-dependency code and always close </html> cleanly. /no_think",
+                "prompt": "Write a complete, compact single-file local-only encrypted scratchpad web app in pure HTML+JS using Web Crypto API (AES-GCM with PBKDF2 passphrase) so notes never leave the browser. Wrap the code in ```html ... ```.",
+                "max_tokens": 2400,
             },
             "laptop": {
                 "role": "Growth & Docs Lead (4B GPU)",
@@ -150,12 +150,26 @@ def build_custom_swarm_tasks(goal: str) -> dict[str, dict[str, Any]]:
 
 
 def extract_html_preview(text: str) -> str:
-    """Extract a fenced ```html ... ``` block if present (for instant playable game preview)."""
-    m = re.search(r"```html\s*([\s\S]*?)```", str(text or ""), flags=re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-    if "<html" in str(text or "").lower() and "<canvas" in str(text or "").lower():
-        return str(text)
+    """Extract a clean playable HTML document from fenced ```html ... ``` or raw HTML output."""
+    raw = str(text or "")
+    m = re.search(r"```(?:html)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE)
+    cand = m.group(1).strip() if m else raw
+    low = cand.lower()
+    start = low.find("<!doctype html")
+    if start < 0:
+        start = low.find("<html")
+    if start >= 0:
+        cand = cand[start:]
+        end = cand.lower().rfind("</html>")
+        if end >= 0:
+            cand = cand[: end + len("</html>")]
+        if "<script" in cand.lower() and "</script>" not in cand.lower():
+            return ""
+        return cand.strip()
+    if m and ("<canvas" in low or "<body" in low or "<div" in low):
+        if "<script" in low and "</script>" not in low:
+            return ""
+        return cand.strip()
     return ""
 
 
@@ -163,7 +177,7 @@ def stream_single_node(
     node: SwarmNodeConfig,
     task: dict[str, Any],
     on_event: Callable[[dict[str, Any]], None] | None = None,
-    timeout: float = 120.0,
+    timeout: float = 180.0,
 ) -> dict[str, Any]:
     """Stream one OpenAI `/v1/chat/completions` request against `node`, emitting live token & tok/s events."""
     url = node.base_url.rstrip("/") + "/v1/chat/completions"
@@ -291,7 +305,7 @@ def run_parallel_swarm(
     tasks_by_slot: dict[str, dict[str, Any]],
     *,
     on_event: Callable[[dict[str, Any]], None] | None = None,
-    timeout: float = 120.0,
+    timeout: float = 180.0,
 ) -> dict[str, Any]:
     """Execute all configured nodes simultaneously and return exact combined cluster throughput."""
     t_start = time.perf_counter()
@@ -443,11 +457,14 @@ SWARM_DEMO_HTML = r"""<!doctype html>
   </section>
 
   <section class="game-box" id="gameBox">
-    <div style="display:flex;justify-content:space-between;align-items:center">
-      <strong style="font-family:var(--mono);color:var(--mint)">LIVE GENERATED HTML5 GAME (BUILT BY YOUR 3-MACHINE CLUSTER)</strong>
-      <button class="btn" id="closeGameBtn">Close</button>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong style="font-family:var(--mono);color:var(--mint)">LIVE GENERATED HTML5 GAME (CLICK INSIDE CANVAS FOR WASD / ARROWS / SPACE)</strong>
+      <div style="display:flex;gap:8px">
+        <button class="btn" id="openTabGameBtn">Open Fullscreen Tab</button>
+        <button class="btn" id="closeGameBtn">Close</button>
+      </div>
     </div>
-    <iframe id="gameFrame" sandbox="allow-scripts"></iframe>
+    <iframe id="gameFrame" sandbox="allow-scripts allow-pointer-lock" tabindex="0"></iframe>
   </section>
 </div>
 <script>
@@ -465,8 +482,17 @@ document.querySelectorAll('[data-preset]').forEach(b => {
 
 $('#playGameBtn').addEventListener('click', () => {
   if (!lastHtmlPreview) return;
-  $('#gameFrame').srcdoc = lastHtmlPreview;
+  const frame = $('#gameFrame');
+  frame.srcdoc = lastHtmlPreview;
   $('#gameBox').classList.add('is-open');
+  $('#gameBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  frame.onload = () => { try { frame.contentWindow.focus(); } catch {} };
+  setTimeout(() => { try { frame.focus(); frame.contentWindow.focus(); } catch {} }, 250);
+});
+$('#openTabGameBtn').addEventListener('click', () => {
+  if (!lastHtmlPreview) return;
+  const blob = new Blob([lastHtmlPreview], { type: 'text/html;charset=utf-8' });
+  window.open(URL.createObjectURL(blob), '_blank');
 });
 $('#closeGameBtn').addEventListener('click', () => $('#gameBox').classList.remove('is-open'));
 
