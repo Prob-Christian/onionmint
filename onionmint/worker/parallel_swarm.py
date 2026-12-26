@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import html
 import http.server
 import json
+from pathlib import Path
 import queue
 import re
 import threading
@@ -271,8 +272,10 @@ def stream_single_node(
             "model": node.model,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "temperature": 0.35,
+            "temperature": 0.4,
+            "top_p": 0.85,
             "max_tokens": int(task.get("max_tokens") or 400),
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": str(task.get("system") or "Be concise.")},
                 {"role": "user", "content": str(task.get("prompt") or "")},
@@ -1358,7 +1361,18 @@ $('#runBtn').addEventListener('click', async () => {
   $('#swarmStatus').textContent = 'Firing all 3 machines simultaneously — watch the stage update live as each box finishes…';
 
   const customGoal = $('#customGoal').value.trim();
-  if (customGoal) setStageMode('custom'); else setStageMode(activePreset);
+  const isCameraBrief = activePreset === 'camera-3d' || (customGoal && /\bcamera\b/i.test(customGoal));
+  if (isCameraBrief) {
+    activePreset = 'camera-3d';
+    document.querySelectorAll('[data-preset]').forEach(x => x.classList.toggle('is-active', x.dataset.preset === 'camera-3d'));
+    setStageMode('camera-3d');
+  } else if (activePreset === 'living-city') {
+    setStageMode('living-city');
+  } else if (customGoal) {
+    setStageMode('custom');
+  } else {
+    setStageMode(activePreset);
+  }
 
   const body = {
     preset: activePreset,
@@ -1420,6 +1434,17 @@ $('#runBtn').addEventListener('click', async () => {
             $('#out' + cap).textContent = 'ERROR: ' + evt.error;
             $('#tps' + cap).textContent = 'OFF';
           }
+        } else if (evt.type === 'camera_kit_ready' && evt.url) {
+          const frame = $('#gameFrame');
+          frame.removeAttribute('srcdoc');
+          frame.src = evt.url;
+          $('#gameBox').classList.add('is-open');
+          $('#gameBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+          $('#openTabGameBtn').onclick = () => window.open(evt.url, '_blank');
+          $('#playGameBtn').style.display = 'inline-block';
+          $('#playGameBtn').textContent = 'Open 3-Machine Camera Viewer';
+          $('#playGameBtn').onclick = () => window.open(evt.url, '_blank');
+          $('#swarmStatus').textContent = `3-Machine Camera built & opened below! (${evt.filename})`;
         } else if (evt.type === 'swarm_done') {
           $('#wallTps').textContent = evt.aggregate_wall_tok_s != null ? Number(evt.aggregate_wall_tok_s).toFixed(1) : 'N/A';
           $('#totalTps').textContent = evt.combined_decode_tok_s != null ? Number(evt.combined_decode_tok_s).toFixed(1) : 'N/A';
@@ -1458,6 +1483,11 @@ def build_swarm_web_server(
         .replace("__CHROMEBOX_MODEL__", html.escape(defaults["chromebox"][1]))
     ).encode("utf-8")
 
+    kit_dir = Path(__file__).resolve().parents[2] / "swarm-kit"
+    kit_viewer = kit_dir / "OnionMint-Camera.html"
+    kit_results = kit_dir / "results"
+    kit_marker = '<script type="application/json" id="batch">null</script>'
+
     class SwarmWebHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1470,6 +1500,17 @@ def build_swarm_web_server(
                 self.end_headers()
                 self.wfile.write(rendered_html)
                 return
+            if path.startswith("/results/"):
+                fname = Path(path[len("/results/"):]).name
+                target = kit_results / fname
+                if fname.endswith(".html") and target.is_file():
+                    data = target.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             if path == "/health":
                 body = json.dumps({"ok": True, "service": "onionmint-parallel-swarm"}).encode("utf-8")
                 self.send_response(200)
@@ -1545,7 +1586,44 @@ def build_swarm_web_server(
                 return
             custom_goal = str(body.get("custom_goal") or "").strip()
             preset_key = str(body.get("preset") or "living-city").strip()
-            tasks = build_custom_swarm_tasks(custom_goal) if custom_goal else SWARM_PRESETS.get(preset_key, SWARM_PRESETS["living-city"])["tasks"]
+            use_camera_kit = (
+                kit_viewer.is_file()
+                and (preset_key == "camera-3d" or (custom_goal and re.search(r"\bcamera\b", custom_goal, flags=re.I)))
+            )
+            kit_spec: dict[str, Any] | None = None
+            kit_brief = ""
+            if use_camera_kit:
+                kit_tpl = kit_viewer.read_text(encoding="utf-8")
+                kit_spec = json.loads(kit_tpl.split('<script type="application/json" id="spec">', 1)[1].split("</script>", 1)[0])
+                kit_brief = custom_goal or str(kit_spec.get("brief") or "Design a retro camera")
+                slots = ("desktop", "laptop", "chromebox")
+                roles = (
+                    "3D Camera Geometry & Lens Engineer",
+                    "Visual Design & Pixel Landscape Print",
+                    "Product Identity, Finish & Accent",
+                )
+                tasks = {
+                    slots[i]: {
+                        "role": roles[i],
+                        "system": "Output ONLY valid JSON matching the requested schema. No prose or markdown.",
+                        "prompt": str(kit_spec["jobs"][i]["prompt"]) + "\nShared brief: " + kit_brief,
+                        "max_tokens": int(kit_spec["jobs"][i]["tokens"]),
+                    }
+                    for i in range(3)
+                }
+            elif preset_key == "living-city":
+                base_tasks = SWARM_PRESETS["living-city"]["tasks"]
+                if custom_goal:
+                    tasks = {
+                        k: {**v, "prompt": f"{v['prompt']}\nShared city theme: {custom_goal}"}
+                        for k, v in base_tasks.items()
+                    }
+                else:
+                    tasks = base_tasks
+            elif custom_goal:
+                tasks = build_custom_swarm_tasks(custom_goal)
+            else:
+                tasks = SWARM_PRESETS.get(preset_key, SWARM_PRESETS["living-city"])["tasks"]
 
             nodes: list[SwarmNodeConfig] = []
             for item in body.get("nodes") or []:
@@ -1564,7 +1642,39 @@ def build_swarm_web_server(
 
             def _worker() -> None:
                 try:
-                    run_parallel_swarm(nodes, tasks, on_event=q.put)
+                    summary = run_parallel_swarm(nodes, tasks, on_event=q.put)
+                    if use_camera_kit and kit_spec is not None:
+                        res_nodes = summary.get("nodes") or {}
+                        ordered = [res_nodes.get(s) or {} for s in ("desktop", "laptop", "chromebox")]
+                        if all(r.get("ok") and isinstance(r.get("json_data"), dict) for r in ordered):
+                            sample = kit_spec["sample"]
+                            data_list = [
+                                {k: r["json_data"].get(k, sample[i][k]) for k in sample[i]}
+                                for i, r in enumerate(ordered)
+                            ]
+                            metrics = [
+                                {
+                                    "model": str(r.get("model") or "")[:110],
+                                    "seconds": float(r.get("wall_s") or 0.0),
+                                    "tokens": int(r["tokens"]) if r.get("tokens_reported") and int(r.get("tokens") or 0) > 0 else None,
+                                }
+                                for r in ordered
+                            ]
+                            batch = {
+                                "data": data_list,
+                                "brief": kit_brief,
+                                "metrics": metrics,
+                                "seconds": float(summary.get("wall_s") or 0.0),
+                                "tps": summary.get("aggregate_wall_tok_s"),
+                            }
+                            encoded = json.dumps(batch, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                            tpl = kit_viewer.read_text(encoding="utf-8")
+                            if tpl.count(kit_marker) == 1:
+                                out_html = tpl.replace(kit_marker, kit_marker.replace(">null<", ">" + encoded + "<"))
+                                kit_results.mkdir(parents=True, exist_ok=True)
+                                fname = f"Camera-{time.strftime('%Y%m%d-%H%M%S')}.html"
+                                (kit_results / fname).write_text(out_html, encoding="utf-8")
+                                q.put({"type": "camera_kit_ready", "url": f"/results/{fname}", "filename": fname})
                 finally:
                     q.put(None)
 
