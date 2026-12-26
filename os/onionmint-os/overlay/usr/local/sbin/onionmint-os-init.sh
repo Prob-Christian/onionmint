@@ -294,7 +294,7 @@ print_status_banner() {
 
     cat <<EOF
 ========================================================================
-  OnionMint OS v0.3.2 — Headless Amnesic AI Compute Appliance (RAM-Only)
+  OnionMint OS v0.3.3 — Headless Amnesic AI Compute Appliance (RAM-Only)
 ========================================================================
   Hardware RAM : ${avail_mb} MB available / ${total_mb} MB total (Swap: OFF)
   LAN Address  : ${lan_ip}
