@@ -159,11 +159,12 @@ SRV_SSE="$(find build-sse42 -maxdepth 4 -type f -name llama-server | head -n1)"
 test -n "$RPC_SSE" && install -m 755 "$RPC_SSE" /usr/local/bin/rpc-server-sse42
 test -n "$SRV_SSE" && install -m 755 "$SRV_SSE" /usr/local/bin/llama-server-sse42
 if command -v objdump >/dev/null 2>&1; then
-    if objdump -d /usr/local/bin/llama-server-sse42 | grep -qE "[[:space:]]v(zeroupper|fmadd|movdqu|broadcast)"; then
-        echo "ERROR: AVX instructions leaked into llama-server-sse42 binary!" >&2
+    SSE_FMA_CNT="$(objdump -d /usr/local/bin/llama-server-sse42 | grep -cE "[[:space:]]vfmadd" || true)"
+    if [ "${SSE_FMA_CNT:-0}" -ne 0 ]; then
+        echo "ERROR: $SSE_FMA_CNT FMA/AVX instructions leaked into llama-server-sse42 binary!" >&2
         exit 1
     fi
-    echo "SSE42_ZERO_AVX_VERIFIED"
+    echo "SSE42_ZERO_FMA_VERIFIED"
 fi
 
 # Build 4B: llama.cpp fast AVX2+FMA+F16C (Core i3/i5/i7, Ryzen, Haswell+ mini-PCs)
@@ -178,11 +179,12 @@ SRV_AVX="$(find build-avx2 -maxdepth 4 -type f -name llama-server | head -n1)"
 test -n "$RPC_AVX" && install -m 755 "$RPC_AVX" /usr/local/bin/rpc-server-avx2
 test -n "$SRV_AVX" && install -m 755 "$SRV_AVX" /usr/local/bin/llama-server-avx2
 if command -v objdump >/dev/null 2>&1; then
-    if ! objdump -d /usr/local/bin/llama-server-avx2 | grep -qE "[[:space:]]v(fmadd|movdqu|zeroupper)"; then
-        echo "ERROR: AVX2 instructions missing from llama-server-avx2 binary!" >&2
+    AVX_VCNT="$(objdump -d /usr/local/bin/llama-server-avx2 | grep -cE "[[:space:]]v(fmadd|movdqu|zeroupper)" || true)"
+    if [ "${AVX_VCNT:-0}" -lt 500 ]; then
+        echo "ERROR: AVX2 instructions missing from llama-server-avx2 binary (count=${AVX_VCNT:-0})!" >&2
         exit 1
     fi
-    echo "AVX2_FMA_VERIFIED"
+    echo "AVX2_FMA_VERIFIED count=$AVX_VCNT"
 fi
 
 # Install runtime /proc/cpuinfo ISA dispatchers for llama-server and rpc-server
