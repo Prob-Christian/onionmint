@@ -146,25 +146,62 @@ cmake --build build --target dynamic_engram_cli -j"$(nproc)"
 install -m 755 build/dynamic_engram_cli /usr/local/bin/dynamic_engram_cli
 [ -f LICENSE ] && cp LICENSE /opt/onionmint-os/engram/LICENSE
 
-# Build 4: llama.cpp native C++ ggml-rpc-server + llama-server (MIT — universal SSE4.2, zero AVX/FMA/F16C SIGILL on Celerons/Chromeboxes)
+# Build 4A: llama.cpp universal SSE4.2 (Celeron/Pentium/Chromebox — zero AVX/FMA/F16C SIGILL)
 cd /tmp/llama-build
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build-sse42 -DCMAKE_BUILD_TYPE=Release \
     -DGGML_RPC=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF \
     -DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF \
     -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_SSE42=ON >/dev/null
-cmake --build build --target ggml-rpc-server llama-server -j"$(nproc)"
-RPC_BIN="$(find build -maxdepth 4 -type f \( -name ggml-rpc-server -o -name rpc-server \) | head -n1)"
-SRV_BIN="$(find build -maxdepth 4 -type f -name llama-server | head -n1)"
-test -n "$RPC_BIN" && install -m 755 "$RPC_BIN" /usr/local/bin/rpc-server && ln -sf /usr/local/bin/rpc-server /usr/local/bin/ggml-rpc-server
-test -n "$SRV_BIN" && install -m 755 "$SRV_BIN" /usr/local/bin/llama-server
+cmake --build build-sse42 --target ggml-rpc-server llama-server -j"$(nproc)"
+RPC_SSE="$(find build-sse42 -maxdepth 4 -type f \( -name ggml-rpc-server -o -name rpc-server \) | head -n1)"
+SRV_SSE="$(find build-sse42 -maxdepth 4 -type f -name llama-server | head -n1)"
+test -n "$RPC_SSE" && install -m 755 "$RPC_SSE" /usr/local/bin/rpc-server-sse42
+test -n "$SRV_SSE" && install -m 755 "$SRV_SSE" /usr/local/bin/llama-server-sse42
 if command -v objdump >/dev/null 2>&1; then
-    if objdump -d /usr/local/bin/llama-server | grep -qE "[[:space:]]v(zeroupper|fmadd|movdqu|broadcast)"; then
-        echo "ERROR: AVX instructions leaked into llama-server binary!" >&2
+    if objdump -d /usr/local/bin/llama-server-sse42 | grep -qE "[[:space:]]v(zeroupper|fmadd|movdqu|broadcast)"; then
+        echo "ERROR: AVX instructions leaked into llama-server-sse42 binary!" >&2
         exit 1
     fi
     echo "SSE42_ZERO_AVX_VERIFIED"
 fi
+
+# Build 4B: llama.cpp fast AVX2+FMA+F16C (Core i3/i5/i7, Ryzen, Haswell+ mini-PCs)
+cmake -S . -B build-avx2 -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_RPC=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_SERVER=ON \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF \
+    -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=OFF \
+    -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_SSE42=ON >/dev/null
+cmake --build build-avx2 --target ggml-rpc-server llama-server -j"$(nproc)"
+RPC_AVX="$(find build-avx2 -maxdepth 4 -type f \( -name ggml-rpc-server -o -name rpc-server \) | head -n1)"
+SRV_AVX="$(find build-avx2 -maxdepth 4 -type f -name llama-server | head -n1)"
+test -n "$RPC_AVX" && install -m 755 "$RPC_AVX" /usr/local/bin/rpc-server-avx2
+test -n "$SRV_AVX" && install -m 755 "$SRV_AVX" /usr/local/bin/llama-server-avx2
+if command -v objdump >/dev/null 2>&1; then
+    if ! objdump -d /usr/local/bin/llama-server-avx2 | grep -qE "[[:space:]]v(fmadd|movdqu|zeroupper)"; then
+        echo "ERROR: AVX2 instructions missing from llama-server-avx2 binary!" >&2
+        exit 1
+    fi
+    echo "AVX2_FMA_VERIFIED"
+fi
+
+# Install runtime /proc/cpuinfo ISA dispatchers for llama-server and rpc-server
+cat > /usr/local/bin/llama-server <<"WRAP"
+#!/bin/sh
+if grep -qw avx2 /proc/cpuinfo 2>/dev/null && grep -qw fma /proc/cpuinfo 2>/dev/null && grep -qw f16c /proc/cpuinfo 2>/dev/null && grep -qw bmi2 /proc/cpuinfo 2>/dev/null && [ -x /usr/local/bin/llama-server-avx2 ]; then
+    exec /usr/local/bin/llama-server-avx2 "$@"
+fi
+exec /usr/local/bin/llama-server-sse42 "$@"
+WRAP
+cat > /usr/local/bin/rpc-server <<"WRAP"
+#!/bin/sh
+if grep -qw avx2 /proc/cpuinfo 2>/dev/null && grep -qw fma /proc/cpuinfo 2>/dev/null && grep -qw f16c /proc/cpuinfo 2>/dev/null && grep -qw bmi2 /proc/cpuinfo 2>/dev/null && [ -x /usr/local/bin/rpc-server-avx2 ]; then
+    exec /usr/local/bin/rpc-server-avx2 "$@"
+fi
+exec /usr/local/bin/rpc-server-sse42 "$@"
+WRAP
+chmod 755 /usr/local/bin/llama-server /usr/local/bin/rpc-server
+ln -sf /usr/local/bin/rpc-server /usr/local/bin/ggml-rpc-server
 [ -f LICENSE ] && cp LICENSE /opt/onionmint-os/llama-cpp/LICENSE
 
 cd /
@@ -180,8 +217,13 @@ chroot "$CHROOT" /bin/bash -euo pipefail -c '
 PYTHONPATH=/opt/onionmint-os python3 -c "import websockets, numpy, httpx, socks, cryptography, onionmint.worker.pipeline_stage, onionmint.worker.agent, onionmint.worker.engram_backend, onionmint.worker.llama_rpc_cluster; print(\"CHROOT_IMPORT_OK\")"
 PYTHONPATH=/opt/onionmint-os python3 /opt/onionmint-os/onionmint/worker/pipeline_stage.py --help >/dev/null
 test -x /usr/local/bin/dynamic_engram_cli
+test -x /usr/local/bin/rpc-server-sse42
+test -x /usr/local/bin/rpc-server-avx2
+test -x /usr/local/bin/llama-server-sse42
+test -x /usr/local/bin/llama-server-avx2
 test -x /usr/local/bin/rpc-server
 test -x /usr/local/bin/llama-server
+/usr/local/bin/llama-server --version >/dev/null
 systemctl enable onionmint-os-worker.service
 update-initramfs -u -k all
 '

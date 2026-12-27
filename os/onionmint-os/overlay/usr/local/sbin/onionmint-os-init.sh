@@ -292,11 +292,17 @@ print_status_banner() {
         fw_label="LAN Inbound + HTTPS Hub"
     fi
 
+    local isa_label="SSE4.2 (universal Celeron-safe)"
+    if grep -qw avx2 /proc/cpuinfo 2>/dev/null && grep -qw fma /proc/cpuinfo 2>/dev/null && grep -qw f16c /proc/cpuinfo 2>/dev/null && grep -qw bmi2 /proc/cpuinfo 2>/dev/null; then
+        isa_label="AVX2+FMA+F16C (auto-dispatched)"
+    fi
+
     cat <<EOF
 ========================================================================
-  OnionMint OS v0.3.3 — Headless Amnesic AI Compute Appliance (RAM-Only)
+  OnionMint OS v0.3.4 — Headless Amnesic AI Compute Appliance (RAM-Only)
 ========================================================================
   Hardware RAM : ${avail_mb} MB available / ${total_mb} MB total (Swap: OFF)
+  CPU ISA      : ${isa_label}
   LAN Address  : ${lan_ip}
   RPC Backend  : $([ "${RPC_LIVE:-0}" = "1" ] && echo "llama.cpp rpc-server LIVE on ${lan_ip%%/*}:50052 (LAN-only)" || echo "standby (see /run/onionmint/rpc-server.log)")
   Pool / Engine: ${ONIONMINT_POOL_MODE} / ${ONIONMINT_EXEC_MODE}
