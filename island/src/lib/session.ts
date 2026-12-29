@@ -24,6 +24,25 @@ export function isSpokenStop(text:string) {
 export function endChatPhrase(text:string) {
   return isSpokenStop(text) || /^(?:please )?(?:stop|cancel|end (?:the )?conversation|stop listening)(?: please)?$/.test(normalizePhrase(text));
 }
+const SINGLE_WORD_COMMANDS = new Set([
+  "pause", "resume", "undo", "redo", "copy", "paste", "save", "refresh",
+  "reload", "back", "forward", "mute", "unmute", "retry", "play", "scroll",
+]);
+const ACTION_CUE_RE = /\b(open|launch|start|go|visit|play|click|press|tap|type|write|search|find|look|scroll|close|quit|exit|switch|set|turn|change|adjust|volume|mute|unmute|draw|paint|show|point|highlight|run|make|create|delete|remove|copy|paste|undo|save|actually|instead|wait|pause|resume|retry|continue|skip|next|chrome|firefox|edge|spotify|youtube|calculator|notepad|discord|capcut|minecraft|coolmath|gmail|settings|explorer)\b/i;
+
+// Filters Whisper background-noise hallucinations ("chains.", "okay.", "yeah.") before hands-free auto-execution.
+export function isLikelyVoiceCommand(text:string, midTask = false) {
+  const norm = normalizePhrase(text);
+  if (!norm || norm.length < 3) return false;
+  const words = norm.split(" ").filter(Boolean);
+  if (words.length === 1) {
+    return !midTask && SINGLE_WORD_COMMANDS.has(words[0]);
+  }
+  if (midTask) {
+    return norm.length >= 8 && ACTION_CUE_RE.test(norm);
+  }
+  return norm.length >= 5;
+}
 export function msLabel(n?:number) {
   if (n === undefined) return "—";
   return n >= 1000 ? (n/1000).toFixed(1)+" s" : Math.round(n)+" ms";

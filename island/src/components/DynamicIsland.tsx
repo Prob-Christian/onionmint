@@ -1,4 +1,4 @@
-import {recognitionCounts, chooseChatModel, isSpokenStop, endChatPhrase, msLabel, reportText, checkPhrase, practicePhrases, summarize, type Practice, type PracticeResult, type Trial, type Comparison, scoreTrial, type Pace, type Timings} from "../lib/session";
+import {recognitionCounts, chooseChatModel, isSpokenStop, endChatPhrase, isLikelyVoiceCommand, msLabel, reportText, checkPhrase, practicePhrases, summarize, type Practice, type PracticeResult, type Trial, type Comparison, scoreTrial, type Pace, type Timings} from "../lib/session";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -121,7 +121,7 @@ const WINDOW_DIMS: Record<IslandMode, { w: number; h: number; focus: boolean }> 
 
 const outcomeLabels: Record<string, string> = {
   success: "Verified", review: "Check the result", failed: "Task failed",
-  cancelled: "Stopped", blocked: "Action blocked", denied: "Permission denied", clarify: "More detail needed",
+  cancelled: "Stopped", stopped: "Stopped", blocked: "Action blocked", denied: "Permission denied", clarify: "More detail needed", guide: "Pointing on screen",
 };
 
 function PixelOnion() {
@@ -188,6 +188,11 @@ export const DynamicIsland: React.FC = () => {
   const [checks,setChecks] = useState<Partial<Record<Practice,PracticeResult>>>({});
   const [armNext,setArmNext] = useState(false);
   const [stopReady,setStopReady] = useState(false);
+  const [liveComputer, setLiveComputer] = useState(false);
+  const liveComputerRef = useRef(false);
+  const [pendingLiveGoal, setPendingLiveGoal] = useState<string>("");
+  const pendingLiveTimerRef = useRef<number | null>(null);
+  const runGoalRef = useRef<(overrideGoal?: string) => Promise<void>>(async () => {});
   const stopToken=useRef(0);
   const interrupted=useRef(0);
   const hadOnset=useRef(false);
@@ -261,6 +266,8 @@ export const DynamicIsland: React.FC = () => {
   const [steps, setSteps] = useState<StepItem[]>([]);
   const [permission, setPermission] = useState<PermissionPrompt | null>(null);
   const [doneBanner, setDoneBanner] = useState<DoneBanner | null>(null);
+  const [trackerExpanded, setTrackerExpanded] = useState(false);
+  const [doneExpanded, setDoneExpanded] = useState(false);
 
   // + Add HF Model state
   const [hfRepoInput, setHfRepoInput] = useState("");
@@ -273,15 +280,21 @@ export const DynamicIsland: React.FC = () => {
   const pokeResetTimerRef = useRef<number | null>(null);
   const [squish, setSquish] = useState(false);
 
-  // Sync window size & center on top of screen whenever mode, live mic banner, or done summary changes
+  // Sync window size & center on top of screen whenever mode, compact pills, live mic banner, or done summary changes
   useEffect(() => {
     modeRef.current = mode;
-    const dim = WINDOW_DIMS[mode];
-    const extraMicH = (listeningMic && mode==="home") || ((continuous || listeningMic) && mode==="chat") ? 42 : 0;
+    const compactTracker = mode === "tracker" && !trackerExpanded;
+    const compactDone = mode === "done" && !!doneBanner && !doneExpanded;
+    const dim = compactTracker
+      ? { w: 384, h: 52, focus: false }
+      : compactDone
+        ? { w: 468, h: 54, focus: false }
+        : WINDOW_DIMS[mode];
+    const extraMicH = ((listeningMic || !!pendingLiveGoal) && mode==="home") || ((continuous || listeningMic) && mode==="chat") ? 42 : 0;
     const focusWindow=dim.focus && mode!==lastResizeMode.current;
     lastResizeMode.current=mode;
     let extraDoneH = 0;
-    if (mode === "done" && doneBanner?.summary) {
+    if (mode === "done" && !compactDone && doneBanner?.summary) {
       const len = doneBanner.summary.length;
       const lines = doneBanner.summary.split("\n").length;
       if (len > 190 || lines >= 4) extraDoneH = 92;
@@ -289,7 +302,20 @@ export const DynamicIsland: React.FC = () => {
       else extraDoneH = 18;
     }
     invoke("resize_island", { width: dim.w, height: dim.h + (voiceOnly?66:0) + extraMicH + extraDoneH + (routeAlert && (mode === "home" || mode === "chat") ? 48 : 0), focusWindow }).catch(() => {});
-  }, [mode, listeningMic, doneBanner, routeAlert, continuous]);
+  }, [mode, trackerExpanded, doneExpanded, listeningMic, pendingLiveGoal, doneBanner, routeAlert, continuous]);
+
+  const cancelPendingLive = useCallback((notice?: string) => {
+    if (pendingLiveTimerRef.current) {
+      window.clearTimeout(pendingLiveTimerRef.current);
+      pendingLiveTimerRef.current = null;
+    }
+    setPendingLiveGoal("");
+    if (notice) {
+      setMicNotice(notice);
+      if (micNoticeTimerRef.current) window.clearTimeout(micNoticeTimerRef.current);
+      micNoticeTimerRef.current = window.setTimeout(() => setMicNotice(""), 3200);
+    }
+  }, []);
 
   const showMicNotice = useCallback((msg: string) => {
     setMicNotice(msg);
@@ -518,7 +544,8 @@ export const DynamicIsland: React.FC = () => {
 
     listen<DoneBanner>("island:agent-done", (ev) => {
       if (runRef.current || activeReqIdRef.current || voiceBusy.current || loopRef.current) return;
-      setDoneBanner({ ...ev.payload, outcome: "review" });
+      setDoneExpanded(false);
+      setDoneBanner({ ...ev.payload, outcome: ev.payload?.outcome || "review" });
       setPermission(null);
       setMode("done");
     }).then(keep);
@@ -812,19 +839,22 @@ export const DynamicIsland: React.FC = () => {
   );
 
   voiceSubmit.current = text => { void sendChatMessage(text); };
-  const runCopilotFromHome = async () => {
-    const goal = promptInput.trim();
+  const runCopilotFromHome = async (overrideGoal?: string) => {
+    const goal = (overrideGoal !== undefined ? overrideGoal : promptInput).trim();
     if (!goal || routeAlert || runRef.current || activeReqIdRef.current || paused || voiceBusy.current) return;
     const runId = crypto.randomUUID();
     runRef.current = runId;
-    setWatchStop(armNext);setArmNext(false);
+    setWatchStop(armNext || liveComputerRef.current);setArmNext(false);
     taskStarted.current = performance.now(); setTaskSeconds(0);
     setMicNotice("");
     setTask(goal);
     setProjectName("OnionMint");
-    setAgentName("Windows Tray");
-    setPromptInput("");
+    setAgentName("@Computer");
+    setPromptInput(overrideGoal === undefined ? "" : overrideGoal);
     setSteps([]);
+    setTrackerExpanded(false);
+    setDoneExpanded(false);
+    invoke("set_overlay_state", { event: { active: false, mode: "idle" } }).catch(() => {});
     setMode("tracker");
     try {
       const result = await invoke<DoneBanner>("run_local_copilot_goal", {
@@ -847,6 +877,7 @@ export const DynamicIsland: React.FC = () => {
       }
     }
   };
+  runGoalRef.current = runCopilotFromHome;
 
   // Only the final transcript is eligible for chat. Desktop commands always remain drafts.
   const toggleVoiceMic = async (overlap=false, test?:Practice) => {
@@ -860,13 +891,13 @@ export const DynamicIsland: React.FC = () => {
     if (routeAlert && chat) return;
     if (watchStop) { stopAll(); setMode("home"); return; }
     if (!overlap && (runRef.current || activeReqIdRef.current || mode === "tracker" || permission)) stopAll();
-    if (!chat && !test) setMode("home");
+    if (!chat && !test && !(liveComputerRef.current && mode === "done")) setMode("home");
     const token = ++voiceToken.current;
     practiceRef.current=test||null;setPractice(test||null);setManualCopy("");
     if(test==="stop")setStopDetected(undefined);
     lastCapture.current=null;hadOnset.current=false;
     const startedDuringReply=!!activeReqIdRef.current;
-    const turnPace=test==="stop"?"stop":pace;
+    const turnPace = test === "stop" ? "stop" : (liveComputerRef.current && !chat ? "live" : pace);
     voiceBusy.current = true;
     voiceStarted.current = performance.now();
     setMicNotice("");
@@ -954,6 +985,30 @@ export const DynamicIsland: React.FC = () => {
         }
       }
       else if (chat) setChatInput(transcript);
+      else if (liveComputerRef.current) {
+        if (isSpokenStop(transcript) || endChatPhrase(transcript)) {
+          cancelPendingLive();
+          liveComputerRef.current = false;
+          setLiveComputer(false);
+          showMicNotice("Live voice stopped.");
+          return;
+        }
+        if (!isLikelyVoiceCommand(transcript, false)) {
+          showMicNotice(`Ignored noise · "${transcript.slice(0, 32)}"`);
+          return;
+        }
+        setPromptInput(transcript);
+        cancelPendingLive();
+        setPendingLiveGoal(transcript);
+        if (mode !== "home") setMode("home");
+        pendingLiveTimerRef.current = window.setTimeout(() => {
+          pendingLiveTimerRef.current = null;
+          setPendingLiveGoal("");
+          if (liveComputerRef.current && !runRef.current) {
+            void runGoalRef.current(transcript);
+          }
+        }, 1150);
+      }
       else {
         setPromptInput(transcript);
         showMicNotice("Check the words, then press Run.");
@@ -987,6 +1042,18 @@ export const DynamicIsland: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [continuous, mode, paused, isStreaming, listeningMic, cluster.platform, routeAlert]);
 
+  // Hands-free Live Voice loop for @Computer Control (home/done -> listen -> 1.15s confirm strip -> auto-execute)
+  useEffect(() => {
+    if (!liveComputer || (mode !== "home" && mode !== "done") || paused || listeningMic || !!pendingLiveGoal || routeAlert || runRef.current) return;
+    const delay = mode === "done" ? 1100 : 180;
+    const id = window.setTimeout(() => {
+      if (liveComputerRef.current && !voiceBusy.current && !runRef.current && !pendingLiveTimerRef.current) {
+        micAction.current(false);
+      }
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [liveComputer, mode, paused, listeningMic, pendingLiveGoal, routeAlert]);
+
   useEffect(() => {
     if (mode !== "tracker" || !runRef.current) return;
     const timer = window.setInterval(()=>setTaskSeconds(Math.floor((performance.now()-taskStarted.current)/1000)),1000);
@@ -1005,12 +1072,28 @@ export const DynamicIsland: React.FC = () => {
           inFlight=true;
           const captureId=++voiceToken.current;
           stopToken.current=captureId;setStopReady(false);
-          const result=await invoke<string>("listen_offline_voice",{timeoutSec:12,captureId,pace:"stop",shortClips});
+          hadOnset.current=false;
+          const midPace = liveComputerRef.current ? "live" : "stop";
+          const result=await invoke<string>("listen_offline_voice",{timeoutSec:12,captureId,pace:midPace,shortClips});
           inFlight=false;
           if(disposed || runRef.current!==id) return;
           stopToken.current=0;setStopReady(false);
-          if(isSpokenStop(result)) {
+          if(isSpokenStop(result) || (liveComputerRef.current && endChatPhrase(result))) {
+            liveComputerRef.current = false;
+            setLiveComputer(false);
             stopAll(); setPromptInput(task); setMode("home"); showMicNotice("Stopped by voice."); return;
+          }
+          // Live Voice mid-task re-steering: require genuine speech onset + real multi-word action command (never pivot on random noise like "chains.")
+          const steered = (result || "").trim();
+          if (liveComputerRef.current && hadOnset.current && steered !== "__USE_WEB_SPEECH__" && isLikelyVoiceCommand(steered, true)) {
+            stopAll();
+            showMicNotice(`Pivoting → ${steered.slice(0, 44)}`);
+            await invoke("stop_copilot", { runId: id }).catch(() => {});
+            await new Promise(resolve => window.setTimeout(resolve, 220));
+            if (liveComputerRef.current) {
+              void runGoalRef.current(steered);
+            }
+            return;
           }
           await new Promise(resolve=>window.setTimeout(resolve,200));
         }
@@ -1028,6 +1111,7 @@ export const DynamicIsland: React.FC = () => {
 
   useEffect(() => {
     const onBlur = () => {
+      if (liveComputerRef.current) return;
       if(loopRef.current)stopReply();
       if (loopRef.current || voiceBusy.current) stopVoiceMic(true);
     };
@@ -1165,9 +1249,14 @@ export const DynamicIsland: React.FC = () => {
       onClick={() => void toggleVoiceMic()} disabled={paused || (listeningMic && !micReady)}>
     {listeningMic ? <MicOff size={17} /> : <Mic size={17} />}
   </button>;
+  const compactTracker = mode === "tracker" && !trackerExpanded;
+  const compactDone = mode === "done" && !!doneBanner && !doneExpanded;
+  const latestStepTitle = steps.length ? steps[steps.length - 1].title : (micNotice || task || "Working…");
   const pillClasses = [
     "island-pill",
     mode === "collapsed" ? "is-collapsed" : "",
+    compactTracker ? "is-compact-tracker" : "",
+    compactDone ? "is-compact-done" : "",
     mode === "permission" ? "is-permission" : "",
     mode === "dropzone" ? "is-dropzone" : "",
     listeningMic ? "is-listening" : "",
@@ -1190,6 +1279,70 @@ export const DynamicIsland: React.FC = () => {
           <div className="collapsed-bar" title="Open OnionMint Island">
             <div className="collapsed-left"><PixelOnion /><b>Island</b></div>
             <span className="om-route"><i data-live={cluster.connected && !paused} />{paused ? "Paused" : "Open"}</span>
+          </div>
+        ) : compactTracker ? (
+          <div className="om-compact-run" title={`${task} — click chevron to inspect steps, Esc or move mouse to take over`}>
+            <div className="om-onion-pulse"><PixelOnion /></div>
+            <div className="om-compact-meta">
+              <span className="om-compact-step">{latestStepTitle}</span>
+              <span className="om-compact-time">{taskSeconds}s</span>
+            </div>
+            <div className="om-compact-actions">
+              <button
+                className="om-compact-btn"
+                title="Expand live steps"
+                onClick={(e) => { e.stopPropagation(); setTrackerExpanded(true); }}
+              >
+                <ChevronDown size={14} />
+              </button>
+              <button
+                className="om-compact-stop"
+                title="Stop (or press Esc / move mouse)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  liveComputerRef.current = false;
+                  setLiveComputer(false);
+                  setPromptInput(runRef.current ? task : "");
+                  stopAll();
+                  setMode("home");
+                }}
+              >
+                <span aria-hidden="true">■</span>
+              </button>
+            </div>
+          </div>
+        ) : compactDone && doneBanner ? (
+          <div className="om-compact-run om-compact-done" role="status" title={doneBanner.summary}>
+            <div className="om-done-badge" data-outcome={doneBanner.outcome || "review"}>
+              {doneBanner.outcome === "success" ? <Check size={14} /> : <PixelOnion />}
+            </div>
+            <div className="om-compact-meta">
+              <strong className="om-done-tag" data-outcome={doneBanner.outcome || "review"}>
+                {outcomeLabels[doneBanner.outcome || "review"] || "Check the result"}
+              </strong>
+              <span className="om-compact-step">{doneBanner.summary}</span>
+            </div>
+            <div className="om-compact-actions">
+              <button
+                className="om-compact-btn"
+                title="Expand result details & copy"
+                onClick={(e) => { e.stopPropagation(); setDoneExpanded(true); }}
+              >
+                <ChevronDown size={14} />
+              </button>
+              <button
+                className="om-compact-btn"
+                title="Dismiss to Island home"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  invoke("set_overlay_state", { event: { active: false, mode: "idle" } }).catch(() => {});
+                  setDoneBanner(null);
+                  setMode("home");
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
           </div>
         ) : (
           <>
@@ -1224,11 +1377,22 @@ export const DynamicIsland: React.FC = () => {
               <section className="om-control">
                 <div className="home-prompt-row">
                   <input className="island-input" autoFocus aria-label="Windows command" placeholder="What should I do on your PC?"
-                    disabled={paused || listeningMic} value={promptInput} onChange={e => setPromptInput(e.target.value)}
-                    onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void runCopilotFromHome(); }} />
+                    disabled={paused || listeningMic} value={promptInput}
+                    onFocus={() => {
+                      if (pendingLiveGoal) {
+                        liveComputerRef.current = false;
+                        setLiveComputer(false);
+                        cancelPendingLive("Live paused for editing — press Run when ready.");
+                      }
+                    }}
+                    onChange={e => { if (pendingLiveGoal) cancelPendingLive(); setPromptInput(e.target.value); }}
+                    onKeyDown={e => {
+                      if (e.key === "Escape" && pendingLiveGoal) { cancelPendingLive("Cancelled voice command."); return; }
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) { cancelPendingLive(); void runCopilotFromHome(); }
+                    }} />
                   {micButton}
                   <button className="om-run" disabled={!!routeAlert || paused || !promptInput.trim() || listeningMic}
-                    onClick={() => void runCopilotFromHome()}>Run <ArrowUp size={15}/></button>
+                    onClick={() => { cancelPendingLive(); void runCopilotFromHome(); }}>Run <ArrowUp size={15}/></button>
                 </div>
                 {listeningMic && <div className="om-live" role="status">
                   <i style={{ height: 5 + Math.min(16, micLevel * 0.25) }}/>
@@ -1236,14 +1400,35 @@ export const DynamicIsland: React.FC = () => {
                   <span>{micInterim || (micReady ? "Speak a command…" : "Opening microphone…")}</span>
                   <button onClick={() => stopVoiceMic(true)}>Cancel</button>
                 </div>}
+                {!listeningMic && pendingLiveGoal && <div className="om-live om-live-confirm" role="status">
+                  <i style={{ height: 10 }}/>
+                  <strong>RUNNING</strong>
+                  <span title={pendingLiveGoal}>{pendingLiveGoal}</span>
+                  <button onClick={() => { const g = pendingLiveGoal; cancelPendingLive(); void runCopilotFromHome(g); }}>Now</button>
+                  <button onClick={() => {
+                    liveComputerRef.current = false;
+                    setLiveComputer(false);
+                    cancelPendingLive("Edit the command, then press Run.");
+                  }}>Edit</button>
+                  <button onClick={() => { setPromptInput(""); cancelPendingLive("Cancelled — speak again."); }}>Cancel</button>
+                </div>}
                 <div className="om-suggestions">
-                  {["Open Calculator", "Open Notepad"].map(example =>
+                  {["Open Calculator", "Show me Search", "Open Notepad"].map(example =>
                     <button key={example} disabled={paused || listeningMic} onClick={() => setPromptInput(example)}>{example}</button>)}
                   <span role="status">{micNotice || prewarmNote || (cluster.shortcut_ready === false ? "Use the mic button" :
                     <><kbd>{isMac ? "⌘" : "Ctrl"}</kbd><kbd>Shift</kbd><kbd>Space</kbd> Voice</>)}</span>
                 </div>
                 <div className="om-foot">
                   <span className="om-route" title={route}><i data-live={cluster.connected && !paused && cluster.hooks_ready !== false && cluster.engine_ready !== false}/>{route}</span>
+                  {!isMac && <button className="om-voice-stop" aria-pressed={liveComputer}
+                    title="Hands-free Live Voice: speak commands and steer @Computer mid-task" disabled={paused}
+                    onClick={() => {
+                      const next = !liveComputer;
+                      liveComputerRef.current = next;
+                      setLiveComputer(next);
+                      if (!next) { cancelPendingLive(); stopVoiceMic(true); showMicNotice("Live voice off."); }
+                      else { showMicNotice("Live voice on — speak anytime."); }
+                    }}><Mic size={13}/>{liveComputer ? "Live ON" : "Live voice"}</button>}
                   {!isMac && <button className="om-voice-stop" aria-pressed={armNext}
                     title="Listen for Stop Island during the next task only" disabled={paused||listeningMic}
                     onClick={()=>setArmNext(current=>!current)}><Mic size={13}/>{armNext?"Voice stop armed":"Arm voice stop"}</button>}
@@ -1254,7 +1439,19 @@ export const DynamicIsland: React.FC = () => {
 
             {mode === "tracker" && (
               <section className="om-tracker">
-                <div className="om-task"><b>{task || projectName}</b><span>{agentName} {activeStepCount}</span></div>
+                <div className="om-task">
+                  <b>{task || projectName}</b>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {agentName} {activeStepCount}
+                    <button
+                      title="Collapse to compact Onion pill"
+                      style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                      onClick={() => setTrackerExpanded(false)}
+                    >
+                      Minimize
+                    </button>
+                  </span>
+                </div>
                 <div className="om-steps" aria-live="polite">
                   {!steps.length && <div><i/>Checking the Windows connection…</div>}
                   {steps.map(step => <div key={step.step} title={step.title}>
@@ -1265,7 +1462,7 @@ export const DynamicIsland: React.FC = () => {
                   {runRef.current && !isMac && <button className="om-voice-stop" aria-pressed={watchStop}
                     title="Use the microphone for this task only. Say Stop Island to interrupt."
                     onClick={()=>setWatchStop(v=>!v)}><Mic size={14}/>{watchStop ? stopReady ? "Mic on · Say “Stop Island”" : "Starting mic…" : "Enable voice stop"}</button>}
-                  <button className="om-stop" onClick={() => { setPromptInput(runRef.current ? task : ""); stopAll(); setMode("home"); }}>
+                  <button className="om-stop" onClick={() => { liveComputerRef.current = false; setLiveComputer(false); setPromptInput(runRef.current ? task : ""); stopAll(); setMode("home"); }}>
                     <span aria-hidden="true">■</span> Stop
                   </button>
                 </div>
@@ -1312,7 +1509,10 @@ export const DynamicIsland: React.FC = () => {
                   {doneBanner.last_command && <button onClick={() => {
                     setPromptInput(doneBanner.last_command || ""); setMode("home");
                   }}>Edit request</button>}
-                  <button className="om-run" onClick={() => setMode("home")}>Close</button>
+                  <button className="om-run" onClick={() => {
+                    invoke("set_overlay_state", { event: { active: false, mode: "idle" } }).catch(() => {});
+                    setMode("home");
+                  }}>Close</button>
                 </div>
               </section>
             )}

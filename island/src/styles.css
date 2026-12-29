@@ -974,6 +974,9 @@ body,
   color: var(--mint); border-color: #8ee5be44; background: #8ee5be0c;
 }
 .om-live { border-radius: 9px; padding: 3px 8px; font-size: 12px; }
+.om-live-confirm { border: 1px solid #8ee5be66; background: #14261f; }
+.om-live-confirm button { padding: 2px 7px; border-radius: 6px; font-size: 11px; border: 1px solid #ffffff24; background: #ffffff10; color: #eff5f2; }
+.om-live-confirm button:hover { background: #ffffff20; }
 .om-live i { width: 4px; border-radius: 5px; transition: height 100ms; }
 .om-live span, .om-task b, .om-steps span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .om-task b { font-size: 15px; color: white; font-weight: 600; }
@@ -1096,3 +1099,326 @@ body,
 .om-procedure .om-score {display:grid;grid-template-columns:1fr 1.55fr 74px;align-items:center;}
 .om-score span:nth-child(2) {color:#d5dad8;}
 .om-score b {font-variant-numeric:tabular-nums;text-align:right;}
+
+/* ============================================================================
+   OnionMint Synced Click-Through Mint Overlay (@Computer Act + Guide Modes)
+   ============================================================================ */
+.om-overlay-doc,
+.om-overlay-doc #root {
+  background: transparent !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
+}
+
+.om-overlay-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 9999;
+}
+
+.om-overlay-root.is-visible {
+  opacity: 1;
+}
+
+.om-edge-aura {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  border-radius: 10px;
+  box-shadow:
+    inset 0 0 0 2.5px rgba(52, 211, 153, 0.72),
+    inset 0 0 38px 6px rgba(52, 211, 153, 0.28),
+    inset 0 0 96px 12px rgba(16, 185, 129, 0.14);
+  animation: omAuraBreathe 2.6s ease-in-out infinite;
+  transition: box-shadow 260ms ease;
+}
+
+.om-overlay-root.is-guide .om-edge-aura {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(52, 211, 153, 0.42),
+    inset 0 0 24px 3px rgba(52, 211, 153, 0.14);
+}
+
+.om-overlay-root.is-amber .om-edge-aura {
+  box-shadow:
+    inset 0 0 0 2.5px rgba(245, 158, 11, 0.8),
+    inset 0 0 42px 8px rgba(245, 158, 11, 0.26);
+}
+
+@keyframes omAuraBreathe {
+  0%, 100% { opacity: 0.76; }
+  50% { opacity: 1; }
+}
+
+.om-overlay-svg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.om-arrow-flow {
+  animation: omArrowDash 0.85s linear infinite;
+}
+
+@keyframes omArrowDash {
+  from { stroke-dashoffset: 40; }
+  to { stroke-dashoffset: 0; }
+}
+
+.om-spotlight-outer {
+  animation: omSpotPulse 1.5s ease-in-out infinite;
+}
+
+@keyframes omSpotPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.om-target-badge,
+.om-overlay-banner {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(9, 12, 17, 0.92);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.65),
+    0 0 18px rgba(52, 211, 153, 0.24);
+  color: #ecfdf5;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  animation: omBadgePop 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.om-overlay-banner {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.om-overlay-root.is-amber .om-target-badge,
+.om-overlay-root.is-amber .om-overlay-banner {
+  border-color: rgba(245, 158, 11, 0.62);
+  color: #fef3c7;
+}
+
+.om-overlay-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 10px #4ade80;
+  flex-shrink: 0;
+}
+
+.om-overlay-root.is-amber .om-overlay-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 10px #fbbf24;
+}
+
+@keyframes omBadgePop {
+  from { opacity: 0; transform: translateY(4px) scale(0.95); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.om-click-ripple {
+  position: fixed;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.om-ripple-ring {
+  position: absolute;
+  left: -26px;
+  top: -26px;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 2.5px solid #4ade80;
+  box-shadow: 0 0 16px rgba(52, 211, 153, 0.65);
+  opacity: 0;
+}
+
+.om-ripple-ring.r1 {
+  animation: omRippleOut 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.om-ripple-ring.r2 {
+  border-color: #a7f3d0;
+  animation: omRippleOut 580ms cubic-bezier(0.16, 1, 0.3, 1) 90ms forwards;
+}
+
+@keyframes omRippleOut {
+  0% { opacity: 0.95; transform: scale(0.25); }
+  100% { opacity: 0; transform: scale(2.35); }
+}
+
+/* Compact Dynamic-Island Running Pill (keeps app toolbars & Vision screenshots unobstructed!) */
+.island-pill.is-compact-tracker {
+  border-radius: 999px;
+  border-color: rgba(52, 211, 153, 0.42);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(52, 211, 153, 0.18),
+    0 0 22px rgba(16, 185, 129, 0.22);
+}
+
+.om-compact-run {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  width: 100%;
+  padding: 0 10px 0 12px;
+  box-sizing: border-box;
+}
+
+.om-onion-pulse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(52, 211, 153, 0.26) 0%, rgba(16, 185, 129, 0.04) 72%);
+  flex-shrink: 0;
+  animation: om-onion-bob 1.15s ease-in-out infinite;
+}
+
+@keyframes om-onion-bob {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+    filter: drop-shadow(0 0 4px rgba(52, 211, 153, 0.45));
+  }
+  50% {
+    transform: translateY(-2px) scale(1.06);
+    filter: drop-shadow(0 0 9px rgba(52, 211, 153, 0.85));
+  }
+}
+
+.om-compact-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.om-compact-step {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 560;
+  color: #ecfdf5;
+}
+
+.om-compact-time {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #6ee7b7;
+  flex-shrink: 0;
+}
+
+.om-compact-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.om-compact-btn,
+.om-compact-stop {
+  appearance: none;
+  border: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  transition: background-color 120ms, transform 120ms;
+}
+
+.om-compact-btn {
+  background: rgba(255, 255, 255, 0.08);
+  color: #d1d5db;
+}
+
+.om-compact-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.om-compact-stop {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  font-size: 10px;
+}
+
+.om-compact-stop:hover {
+  background: rgba(239, 68, 68, 0.36);
+  color: #ffffff;
+}
+
+.island-pill.is-compact-done {
+  border-radius: 999px;
+  border-color: rgba(52, 211, 153, 0.38);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.52),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.om-done-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: rgba(52, 211, 153, 0.2);
+  color: #6ee7b7;
+  flex-shrink: 0;
+}
+
+.om-done-badge[data-outcome="failed"],
+.om-done-badge[data-outcome="stopped"] {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.om-done-tag {
+  font-size: 12px;
+  font-weight: 650;
+  color: #6ee7b7;
+  flex-shrink: 0;
+}
+
+.om-done-tag[data-outcome="failed"],
+.om-done-tag[data-outcome="stopped"] {
+  color: #fca5a5;
+}
+
+.om-done-tag[data-outcome="review"],
+.om-done-tag[data-outcome="clarify"] {
+  color: #fde68a;
+}

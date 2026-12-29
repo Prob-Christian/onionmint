@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 use tokio::sync::oneshot;
 
 const HOOK_PORT: u16 = 17442;
+#[cfg(target_os = "windows")]
+const COPILOT_DAEMON_PORT: u16 = 17443;
 #[cfg(not(target_os = "windows"))]
 const HUB_URL: &str = "https://onionmint.com";
 const LOCAL_PROXY_PORTS: [u16; 9] = [
@@ -48,6 +50,10 @@ struct IslandSharedState {
     shortcut_down: Arc<AtomicBool>,
     chat: Arc<Mutex<interrupt::Chat>>,
     stopped_runs: Arc<Mutex<interrupt::Stops<String>>>,
+    overlay_gen: Arc<AtomicU64>,
+    island_dodged: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    copilot_daemon: Arc<Mutex<Option<std::process::Child>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +122,215 @@ pub struct AgentDoneEvent {
     pub last_command: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DodgeEvent {
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+    #[serde(default)]
+    reset: bool,
+}
+
+fn dodge_island_if_blocking(
+    app: &AppHandle,
+    shared: &IslandSharedState,
+    x: i32,
+    y: i32,
+    reset: bool,
+) {
+    let Some(win) = app.get_webview_window("island") else {
+        return;
+    };
+    let Ok(Some(monitor)) = win.current_monitor().or_else(|_| win.primary_monitor()) else {
+        return;
+    };
+    let Ok(pos) = win.outer_position() else {
+        return;
+    };
+    let Ok(size) = win.outer_size() else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let center_x = mon_pos.x + ((mon_size.width as i32 - size.width as i32) / 2);
+    let top_y = mon_pos.y + (6.0 * scale).round() as i32;
+
+    if reset {
+        shared.island_dodged.store(false, Ordering::Release);
+        let _ = win.set_position(PhysicalPosition::new(center_x, top_y));
+        let logical_bottom = (size.height as f64 / scale) + 6.0;
+        let _ = app.emit_to("overlay", "island:overlay-anchor", logical_bottom);
+        return;
+    }
+
+    let pad = (26.0 * scale).round() as i32;
+    let overlaps = x >= (pos.x - pad)
+        && x <= (pos.x + size.width as i32 + pad)
+        && y >= (pos.y - pad)
+        && y <= (pos.y + size.height as i32 + pad);
+    if overlaps {
+        // Glide Island cleanly to bottom-center above the Windows taskbar so top-center bars (Spotify/VS Code/Chrome) are 100% clickable!
+        shared.island_dodged.store(true, Ordering::Release);
+        let bottom_margin = (68.0 * scale).round() as i32;
+        let dodge_y = mon_pos.y + (mon_size.height as i32 - size.height as i32 - bottom_margin).max(top_y + 180);
+        let _ = win.set_position(PhysicalPosition::new(center_x, dodge_y));
+        let logical_anchor = (dodge_y - mon_pos.y) as f64 / scale;
+        let _ = app.emit_to("overlay", "island:overlay-anchor", logical_anchor);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayTarget {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayEvent {
+    pub run_id: Option<String>,
+    pub active: bool,
+    pub mode: String,
+    pub label: Option<String>,
+    pub target: Option<OverlayTarget>,
+    pub ripple: Option<bool>,
+    pub screen_w: Option<f64>,
+    pub screen_h: Option<f64>,
+    pub island_bottom_y: Option<f64>,
+}
+
+fn ensure_overlay_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("overlay") {
+        return Some(win);
+    }
+    let built = tauri::WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        tauri::WebviewUrl::App("index.html?overlay=1".into()),
+    )
+    .title("OnionMint Overlay")
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .resizable(false)
+    .focused(false)
+    .visible(false)
+    .build()
+    .ok()?;
+
+    if let Some(mon) = app
+        .get_webview_window("island")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| built.primary_monitor().ok().flatten())
+    {
+        let _ = built.set_position(*mon.position());
+        let _ = built.set_size(*mon.size());
+    }
+    let _ = built.set_ignore_cursor_events(true);
+    let _ = built.set_focusable(false);
+    Some(built)
+}
+
+fn push_overlay_event(app: &AppHandle, shared: &IslandSharedState, mut ev: OverlayEvent) {
+    let gen = shared.overlay_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(overlay) = ensure_overlay_window(app) else {
+        return;
+    };
+
+    if let Some(mon) = app
+        .get_webview_window("island")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| overlay.primary_monitor().ok().flatten())
+    {
+        let scale = mon.scale_factor().max(0.5);
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let logical_w = mon_size.width as f64 / scale;
+        let logical_h = mon_size.height as f64 / scale;
+
+        let _ = overlay.set_position(*mon_pos);
+        let _ = overlay.set_size(*mon_size);
+
+        // Convert incoming physical Win32 screen coordinates into CSS logical coordinates
+        if let Some(ref mut t) = ev.target {
+            t.x = (t.x - mon_pos.x as f64) / scale;
+            t.y = (t.y - mon_pos.y as f64) / scale;
+            t.w /= scale;
+            t.h /= scale;
+            t.cx = (t.cx - mon_pos.x as f64) / scale;
+            t.cy = (t.cy - mon_pos.y as f64) / scale;
+        }
+        ev.screen_w = Some(logical_w);
+        ev.screen_h = Some(logical_h);
+
+        if ev.island_bottom_y.is_none() {
+            let bottom = app
+                .get_webview_window("island")
+                .and_then(|w| w.outer_size().ok())
+                .map(|sz| (sz.height as f64 / scale) + 6.0)
+                .unwrap_or(62.0);
+            ev.island_bottom_y = Some(bottom);
+        }
+    }
+
+    if ev.active && ev.mode != "idle" {
+        let _ = overlay.set_ignore_cursor_events(true);
+        let _ = overlay.set_focusable(false);
+        let _ = overlay.show();
+        if let Some(isl) = app.get_webview_window("island") {
+            let _ = isl.set_always_on_top(true);
+        }
+        let _ = app.emit_to("overlay", "island:overlay", ev);
+    } else {
+        let _ = app.emit_to("overlay", "island:overlay", ev);
+        let app_bg = app.clone();
+        let gen_ref = shared.overlay_gen.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            if gen_ref.load(Ordering::Acquire) == gen {
+                if let Some(ov) = app_bg.get_webview_window("overlay") {
+                    let _ = ov.hide();
+                }
+            }
+        });
+    }
+}
+
+fn clear_overlay(app: &AppHandle, shared: &IslandSharedState) {
+    push_overlay_event(
+        app,
+        shared,
+        OverlayEvent {
+            run_id: None,
+            active: false,
+            mode: "idle".into(),
+            label: None,
+            target: None,
+            ripple: None,
+            screen_w: None,
+            screen_h: None,
+            island_bottom_y: None,
+        },
+    );
+}
+
+#[tauri::command]
+fn set_overlay_state(
+    app: AppHandle,
+    state: State<'_, IslandSharedState>,
+    event: OverlayEvent,
+) -> Result<(), String> {
+    push_overlay_event(&app, &state, event);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageInput {
     pub role: String,
@@ -153,12 +368,28 @@ fn resize_island(
     #[cfg(not(target_os = "macos"))]
     let top_margin = (6.0 * scale).round() as i32;
 
-    let y = mon_pos.y + top_margin;
+    let top_y = mon_pos.y + top_margin;
+    let dodged = app
+        .try_state::<IslandSharedState>()
+        .map(|s| s.island_dodged.load(Ordering::Acquire))
+        .unwrap_or(false);
+    let y = if dodged {
+        let bottom_margin = (68.0 * scale).round() as i32;
+        mon_pos.y + (mon_size.height as i32 - phys_h as i32 - bottom_margin).max(top_y + 180)
+    } else {
+        top_y
+    };
 
     win.set_size(PhysicalSize::new(phys_w, phys_h))
         .map_err(|e| e.to_string())?;
     win.set_position(PhysicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
+    let logical_anchor = if dodged {
+        (y - mon_pos.y) as f64 / scale
+    } else {
+        height + 6.0
+    };
+    let _ = app.emit_to("overlay", "island:overlay-anchor", logical_anchor);
 
     if focus_window.unwrap_or(false) {
         let _ = win.set_focus();
@@ -763,6 +994,8 @@ fn interrupt(shared: &IslandSharedState, requested: Option<String>) {
         }
         if let Some(active) = lock.as_ref() {
             active.cancelled.store(true, Ordering::Release);
+            #[cfg(target_os = "windows")]
+            cancel_warm_copilot_daemon(active.id.clone());
         }
         if let Ok(mut map) = shared.pending_permissions.lock() {
             map.clear();
@@ -818,8 +1051,9 @@ async fn listen_offline_voice(
 }
 
 #[tauri::command]
-fn stop_copilot(state: State<'_, IslandSharedState>, run_id: String) {
+fn stop_copilot(app: AppHandle, state: State<'_, IslandSharedState>, run_id: String) {
     interrupt(&state, Some(run_id));
+    clear_overlay(&app, &state);
 }
 
 #[cfg(target_os = "windows")]
@@ -841,6 +1075,71 @@ fn find_onionmint_tray_exe(app: Option<&AppHandle>) -> Option<std::path::PathBuf
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/OnionMintTray.exe"),
     );
     paths.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn cancel_warm_copilot_daemon(run_id: String) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::net::{SocketAddr, TcpStream};
+        let addr = SocketAddr::from(([127, 0, 0, 1], COPILOT_DAEMON_PORT));
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
+            let body = serde_json::json!({ "run_id": run_id }).to_string();
+            let req = format!(
+                "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1:{COPILOT_DAEMON_PORT}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.write_all(req.as_bytes());
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_warm_copilot_daemon_bg(shared: IslandSharedState) {
+    std::thread::spawn(move || {
+        use std::net::{SocketAddr, TcpStream};
+        use std::os::windows::process::CommandExt;
+        let addr = SocketAddr::from(([127, 0, 0, 1], COPILOT_DAEMON_PORT));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            return;
+        }
+        let Some((py_exe, repo_root)) = find_three_controller_runner() else {
+            return;
+        };
+        let child = std::process::Command::new(py_exe)
+            .current_dir(repo_root)
+            .args([
+                "-m",
+                "onionmint.copilot_agent.daemon",
+                "--port",
+                &COPILOT_DAEMON_PORT.to_string(),
+                "--hook-port",
+                &HOOK_PORT.to_string(),
+            ])
+            .env("ONIONMINT_ALLOW_DIRECT_CUDA", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn();
+        if let Ok(c) = child {
+            if let Ok(mut slot) = shared.copilot_daemon.lock() {
+                *slot = Some(c);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn shutdown_warm_copilot_daemon(shared: &IslandSharedState) {
+    if let Ok(mut slot) = shared.copilot_daemon.lock() {
+        if let Some(mut c) = slot.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -913,34 +1212,112 @@ async fn run_local_copilot_goal(
             );
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        {
-            let mut lock = state.runner.lock().map_err(|e| e.to_string())?;
-            if state
-                .stopped_runs
-                .lock()
-                .map_err(|e| e.to_string())?
-                .contains(&run_id)
-                || *state.paused.lock().map_err(|e| e.to_string())?
-            {
-                return Err("Stopped.".into());
+        let wait_deadline = std::time::Instant::now() + Duration::from_millis(2200);
+        loop {
+            let should_wait = {
+                let mut lock = state.runner.lock().map_err(|e| e.to_string())?;
+                if state
+                    .stopped_runs
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .contains(&run_id)
+                    || *state.paused.lock().map_err(|e| e.to_string())?
+                {
+                    return Err("Stopped.".into());
+                }
+                if let Some(existing) = lock.as_ref() {
+                    if existing.cancelled.load(Ordering::Acquire) && std::time::Instant::now() < wait_deadline {
+                        true
+                    } else {
+                        return Err("Wait for the current task to stop.".into());
+                    }
+                } else {
+                    *lock = Some(Running {
+                        id: run_id.clone(),
+                        cancelled: cancelled.clone(),
+                        result: None,
+                    });
+                    false
+                }
+            };
+            if should_wait {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                continue;
             }
-            if lock.is_some() {
-                return Err("Wait for the current task to stop.".into());
-            }
-            *lock = Some(Running {
-                id: run_id.clone(),
-                cancelled: cancelled.clone(),
-                result: None,
-            });
+            break;
         }
         let outcome: Result<(), String> = async {
             use std::os::windows::process::CommandExt;
+            let req_model_low = model.trim().to_lowercase();
+            let wants_explicit_tray_model = !req_model_low.is_empty() && req_model_low != "auto";
+
+            // Fast path FIRST: check warm persistent Copilot daemon (<5ms on loopback) BEFORE probing 9 closed Tray ports!
+            // Eliminates the 3.5-4s "Checking the Windows connection..." stall when running direct 4-GPU Split-Brain!
+            let daemon_url = format!("http://127.0.0.1:{COPILOT_DAEMON_PORT}");
+            let daemon_alive = route::client(180)
+                .ok()
+                .map(|hc| hc.get(format!("{daemon_url}/health")).send());
+            let mut handled_by_daemon = false;
+            let mut resolved_port: u16 = 0;
+
+            if let Some(fut) = daemon_alive {
+                if let Ok(resp) = fut.await {
+                    if resp.status().is_success() {
+                        if wants_explicit_tray_model && is_loopback_proxy_url(&proxy_url) {
+                            let pinned = reqwest::Url::parse(&proxy_url).ok().and_then(|u| u.port());
+                            resolved_port = route::find(&LOCAL_PROXY_PORTS, pinned)
+                                .await
+                                .filter(|r| {
+                                    r.generation == route_generation && !req_model_low.contains("@room:")
+                                })
+                                .map(|r| r.port)
+                                .unwrap_or(0);
+                        }
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("Stopped.".into());
+                        }
+                        handled_by_daemon = true;
+                        let route_env = if resolved_port > 0 { route_generation.as_str() } else { "" };
+                        let payload = serde_json::json!({
+                            "goal": goal,
+                            "model": model,
+                            "proxy_url": if resolved_port > 0 { format!("http://127.0.0.1:{resolved_port}") } else { String::new() },
+                            "route_generation": route_env,
+                            "run_id": run_id,
+                            "max_steps": 20,
+                        });
+                        let http = route::client(300_000)?;
+                        let resp = http
+                            .post(format!("{daemon_url}/run"))
+                            .json(&payload)
+                            .send()
+                            .await
+                            .map_err(|e| format!("Warm Copilot daemon error: {e}"))?;
+                        if !resp.status().is_success() {
+                            return Err(format!("Warm Copilot daemon returned HTTP {}", resp.status()));
+                        }
+                        if let Ok(ev) = resp.json::<AgentDoneEvent>().await {
+                            if let Ok(mut lock) = state.runner.lock() {
+                                if let Some(run) = lock.as_mut() {
+                                    if run.id == run_id && run.result.is_none() {
+                                        run.result = Some(ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if handled_by_daemon {
+                return Ok(());
+            }
+
             let port = if is_loopback_proxy_url(&proxy_url) {
                 let pinned = reqwest::Url::parse(&proxy_url).ok().and_then(|u| u.port());
                 route::find(&LOCAL_PROXY_PORTS, pinned)
                     .await
                     .filter(|r| {
-                        r.generation == route_generation && !model.to_lowercase().contains("@room:")
+                        r.generation == route_generation && !req_model_low.contains("@room:")
                     })
                     .map(|r| r.port)
                     .unwrap_or(0)
@@ -951,6 +1328,7 @@ async fn run_local_copilot_goal(
                 return Err("Stopped.".into());
             }
             let route_env = if port > 0 { route_generation.as_str() } else { "" };
+
             let mut child = if let Some((py_exe, repo_root)) = three_ctrl {
                 let mut cmd = std::process::Command::new(py_exe);
                 cmd.current_dir(repo_root)
@@ -969,6 +1347,7 @@ async fn run_local_copilot_goal(
                 }
                 cmd.env("ONIONMINT_ISLAND_RUN", &run_id)
                     .env("ONIONMINT_ISLAND_ROUTE", route_env)
+                    .env("ONIONMINT_ALLOW_DIRECT_CUDA", "1")
                     .creation_flags(0x08000000)
                     .spawn()
                     .map_err(|e| format!("3-Controller engine could not start. {e}"))?
@@ -1039,13 +1418,22 @@ async fn run_local_copilot_goal(
             map.clear();
         }
         if run.cancelled.load(Ordering::Acquire) {
+            clear_overlay(&app, &state);
             return Err("Stopped.".into());
         }
+        if outcome.is_err() {
+            clear_overlay(&app, &state);
+        }
         outcome?;
-        run.result.ok_or_else(|| {
+        let final_res = run.result.ok_or_else(|| {
+            clear_overlay(&app, &state);
             "Copilot exited without reporting a result. Check that Tray and Island are up to date."
                 .to_string()
-        })
+        })?;
+        if final_res.outcome.as_deref() != Some("guide") {
+            clear_overlay(&app, &state);
+        }
+        Ok(final_res)
     }
 }
 
@@ -1149,6 +1537,15 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
                 let _ = request.respond(tiny_http::Response::from_string("{}"));
                 continue;
             }
+            if url == "/hook/dodge" {
+                if let Ok(ev) = serde_json::from_str::<DodgeEvent>(&body) {
+                    if ev.reset {
+                        dodge_island_if_blocking(&app, &shared, 0, 0, true);
+                        let _ = request.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
+                        continue;
+                    }
+                }
+            }
             let id = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v["run_id"].as_str().map(String::from));
@@ -1171,6 +1568,25 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
                 continue;
             }
 
+            if url == "/hook/dodge" {
+                if let Ok(ev) = serde_json::from_str::<DodgeEvent>(&body) {
+                    dodge_island_if_blocking(&app, &shared, ev.x, ev.y, ev.reset);
+                }
+                let _ = request.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
+                continue;
+            }
+
+            if url == "/hook/overlay" {
+                let is_paused = shared.paused.lock().map(|g| *g).unwrap_or(false);
+                if !is_paused {
+                    if let Ok(ev) = serde_json::from_str::<OverlayEvent>(&body) {
+                        push_overlay_event(&app, &shared, ev);
+                    }
+                }
+                let _ = request.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
+                continue;
+            }
+
             if url == "/hook/step" {
                 let is_paused = shared.paused.lock().map(|g| *g).unwrap_or(false);
                 if !is_paused {
@@ -1184,6 +1600,7 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
 
             if url == "/hook/done" {
                 if let Ok(ev) = serde_json::from_str::<AgentDoneEvent>(&body) {
+                    let keep_guide = ev.outcome.as_deref() == Some("guide");
                     if let Some(id) = &ev.run_id {
                         if let Ok(mut lock) = shared.runner.lock() {
                             if let Some(run) = lock.as_mut() {
@@ -1194,6 +1611,12 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
                         }
                     } else {
                         let _ = app.emit("island:agent-done", ev);
+                    }
+                    if !keep_guide {
+                        clear_overlay(&app, &shared);
+                    }
+                    if shared.island_dodged.load(Ordering::Acquire) {
+                        dodge_island_if_blocking(&app, &shared, 0, 0, true);
                     }
                 }
                 let _ = request.respond(tiny_http::Response::from_string(r#"{"ok":true}"#));
@@ -1224,7 +1647,23 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
                     }
                     map.insert(perm_id.clone(), tx);
                 }
+                let perm_cmd = ev.command.clone();
                 let _ = app.emit("island:permission-request", ev);
+                push_overlay_event(
+                    &app,
+                    &shared,
+                    OverlayEvent {
+                        run_id: None,
+                        active: true,
+                        mode: "permission".into(),
+                        label: Some(format!("Approval needed · {}", perm_cmd.chars().take(40).collect::<String>())),
+                        target: None,
+                        ripple: None,
+                        screen_w: None,
+                        screen_h: None,
+                        island_bottom_y: None,
+                    },
+                );
                 let permissions = shared.pending_permissions.clone();
 
                 // Wait on a dedicated thread so other hooks aren't blocked
@@ -1290,6 +1729,7 @@ pub fn run() {
                             active.cancelled.store(true, Ordering::Release);
                         }
                     }
+                    clear_overlay(app, &shared);
                     let _ = app.emit("island:hotkey-voice", true);
                 })
                 .build(),
@@ -1310,6 +1750,8 @@ pub fn run() {
 
             // 1. Position compact top-center Dynamic Island pill cleanly on startup
             let _ = resize_island(app.handle().clone(), 256.0, 46.0, Some(false));
+            // Pre-create hidden click-through Mint Overlay window so first guide/click draws in <15ms
+            let _ = ensure_overlay_window(app.handle());
 
             // 2. Build clean native System Tray menu (Windows 11 Tray + macOS Menu Bar)
             let open_item = MenuItem::with_id(app, "open", "Open OnionMint", true, None::<&str>)?;
@@ -1339,6 +1781,7 @@ pub fn run() {
                             chat.cancel_current();
                         }
                         interrupt(&shared_for_tray, None);
+                        clear_overlay(app, &shared_for_tray);
                         let _ = app.emit("island:toggle-pause", true);
                     }
                     "quit" => {
@@ -1347,6 +1790,11 @@ pub fn run() {
                             chat.cancel_current();
                         }
                         interrupt(&shared_for_tray, None);
+                        #[cfg(target_os = "windows")]
+                        {
+                            whisper_voice::shutdown_whisper_server();
+                            shutdown_warm_copilot_daemon(&shared_for_tray);
+                        }
                         std::thread::sleep(Duration::from_millis(90));
                         app.exit(0);
                     }
@@ -1370,7 +1818,14 @@ pub fn run() {
             }
 
             // 3. Start local 127.0.0.1:17442 agent/Claude Code hook bridge
-            spawn_local_hook_server(app.handle().clone(), shared_for_setup);
+            spawn_local_hook_server(app.handle().clone(), shared_for_setup.clone());
+
+            // 3.5 Pre-warm persistent Whisper server (17444) + persistent Copilot daemon (17443) for sub-second voice fluency!
+            #[cfg(target_os = "windows")]
+            {
+                whisper_voice::prewarm_whisper_server_bg();
+                spawn_warm_copilot_daemon_bg(shared_for_setup);
+            }
 
             // 4. On Windows: auto-start bundled OnionMintTray.exe --minimized if no local proxy is up yet (zero-config 1-installer experience!)
             #[cfg(target_os = "windows")]
@@ -1399,6 +1854,7 @@ pub fn run() {
             listen_offline_voice,
             stop_offline_voice,
             run_local_copilot_goal,
+            set_overlay_state,
             open_terminal_window,
             open_external_url,
         ])

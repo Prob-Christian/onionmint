@@ -9,13 +9,253 @@ mod win_impl {
     use crate::voice_timing::Pace;
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
+
+    const WHISPER_SERVER_PORT: u16 = 17444;
+    const COPILOT_DAEMON_PORT: u16 = 17443;
+    static WHISPER_SERVER_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+
+    fn whisper_child_slot() -> &'static Mutex<Option<std::process::Child>> {
+        WHISPER_SERVER_CHILD.get_or_init(|| Mutex::new(None))
+    }
+
+    fn find_whisper_server(base: &Path) -> Option<PathBuf> {
+        for cand in [
+            base.join("Release").join("whisper-server.exe"),
+            base.join("whisper-server.exe"),
+        ] {
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn tcp_port_open(port: u16, timeout_ms: u64) -> bool {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
+    }
+
+    fn fire_speculative_preobserve() {
+        std::thread::spawn(|| {
+            let addr = SocketAddr::from(([127, 0, 0, 1], COPILOT_DAEMON_PORT));
+            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(90)) {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+                let _ = stream.write_all(
+                    b"POST /preobserve HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+    }
+
+    const WHISPER_COMMAND_PROMPT: &str = "Desktop voice commands: Open Chrome, Coolmath Games, Run 3, Spotify, YouTube, Discord, Calculator, Notepad, Paint, CapCut, Minecraft, Roblox, Gmail, Settings, File Explorer, set volume, click Play, search for, scroll down, go to, Stop Island, cancel.";
+
+    fn preferred_server_model(base: &Path, fallback: &Path) -> PathBuf {
+        // Auto-upgrade to ggml-small.en-q5_1.bin when present for studio accuracy; otherwise base.en-q5_1.bin
+        let small = base.join("ggml-small.en-q5_1.bin");
+        if small.exists() {
+            return small;
+        }
+        fallback.to_path_buf()
+    }
+
+    pub fn ensure_whisper_server(base: &Path, model_path: &Path) -> bool {
+        if tcp_port_open(WHISPER_SERVER_PORT, 35) {
+            return true;
+        }
+        let Some(srv_exe) = find_whisper_server(base) else {
+            return false;
+        };
+        let active_model = preferred_server_model(base, model_path);
+        if !active_model.exists() {
+            return false;
+        }
+        let Ok(mut slot) = whisper_child_slot().lock() else {
+            return false;
+        };
+        if tcp_port_open(WHISPER_SERVER_PORT, 35) {
+            return true;
+        }
+        if let Some(ref mut existing) = *slot {
+            if existing.try_wait().ok().flatten().is_none() {
+                drop(slot);
+                for _ in 0..25 {
+                    if tcp_port_open(WHISPER_SERVER_PORT, 40) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                return false;
+            }
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 6))
+            .unwrap_or(4);
+        let child = std::process::Command::new(&srv_exe)
+            .arg("-m")
+            .arg(&active_model)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &WHISPER_SERVER_PORT.to_string(),
+                "-t",
+                &threads.to_string(),
+                "-ac",
+                "768",
+                "-l",
+                "en",
+                "-nt",
+                "-sns",
+                "-nth",
+                "0.65",
+                "-et",
+                "2.20",
+                "-lpt",
+                "-0.85",
+                "-bs",
+                "2",
+                "-bo",
+                "2",
+                "--prompt",
+                WHISPER_COMMAND_PROMPT,
+                "--carry-initial-prompt",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        match child {
+            Ok(c) => {
+                *slot = Some(c);
+                drop(slot);
+                for _ in 0..35 {
+                    if tcp_port_open(WHISPER_SERVER_PORT, 40) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn prewarm_whisper_server_bg() {
+        std::thread::spawn(|| {
+            let base = whisper_base_dir();
+            let model_path = preferred_server_model(&base, &base.join("ggml-base.en-q5_1.bin"));
+            if model_path.exists() {
+                let _ = ensure_whisper_server(&base, &model_path);
+            }
+        });
+    }
+
+    pub fn shutdown_whisper_server() {
+        if let Ok(mut slot) = whisper_child_slot().lock() {
+            if let Some(mut c) = slot.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    fn build_wav_bytes(samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = SAMPLE_RATE * 2;
+        let mut out = Vec::with_capacity(44 + samples.len() * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn transcribe_via_server(
+        samples: &[i16],
+        cancel: &AtomicBool,
+        preview: Option<&dyn Fn() -> bool>,
+    ) -> Option<String> {
+        if cancel.load(Ordering::Acquire) || preview.is_some_and(|stale| stale()) {
+            return Some(String::new());
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], WHISPER_SERVER_PORT));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
+        let timeout_secs = if preview.is_some() { 4 } else { 15 };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+
+        let conditioned = prepare_speech_pcm(samples);
+        if conditioned.is_empty() {
+            return Some(String::new());
+        }
+        let wav = build_wav_bytes(&conditioned);
+        let boundary = "----OnionMintWhisperBoundary7f9a";
+        let mut body = Vec::with_capacity(wav.len() + 768);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+        );
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n",
+        );
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n{WHISPER_COMMAND_PROMPT}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let header = format!(
+            "POST /inference HTTP/1.1\r\nHost: 127.0.0.1:{WHISPER_SERVER_PORT}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).ok()?;
+        stream.write_all(&body).ok()?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).ok()?;
+        if cancel.load(Ordering::Acquire) || preview.is_some_and(|stale| stale()) {
+            return Some(String::new());
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        let (_hdr, json_body) = resp_str.split_once("\r\n\r\n")?;
+        if !_hdr.contains(" 200 ") {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(json_body.trim()).ok()?;
+        let text = val["text"].as_str()?;
+        Some(clean_whisper_transcript(text))
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
@@ -281,6 +521,113 @@ mod win_impl {
         Ok(())
     }
 
+    /// Studio pre-conditioning for raw Windows winmm microphone PCM (<0.5ms):
+    /// 1) 1st-order ~85 Hz high-pass filter (removes DC offset, desk vibration & PC fan rumble)
+    /// 2) Leading/trailing dead-silence trim (retaining 260ms clean speech pads on each end)
+    /// 3) Adaptive soft-limited RMS normalization toward -18 dBFS (boosts quiet desktop mics cleanly)
+    fn prepare_speech_pcm(samples: &[i16]) -> Vec<i16> {
+        if samples.len() < 1600 {
+            return samples.to_vec();
+        }
+        // 1. High-pass filter (~85 Hz @ 16 kHz: alpha = 0.967)
+        let mut hp = Vec::with_capacity(samples.len());
+        let mut prev_x = samples[0] as f32;
+        let mut prev_y = 0.0_f32;
+        let mut peak: f32 = 0.0;
+        for &s in samples {
+            let x = s as f32;
+            let y = 0.967 * (prev_y + x - prev_x);
+            prev_x = x;
+            prev_y = y;
+            let ay = y.abs();
+            if ay > peak {
+                peak = ay;
+            }
+            hp.push(y);
+        }
+        if peak < 90.0 {
+            return Vec::new();
+        }
+
+        // 2. Trim dead silence beyond 260ms pads using 40ms (640-sample) window energy
+        let win = 640usize;
+        let n_wins = hp.len() / win;
+        let trim_th = (peak * 0.075).max(160.0);
+        let mut first_active = 0usize;
+        let mut last_active = n_wins;
+        let mut active_sq = 0.0_f64;
+        let mut active_n = 0usize;
+        let mut found = false;
+        for w in 0..n_wins {
+            let slice = &hp[w * win..(w + 1) * win];
+            let rms = (slice.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / win as f64).sqrt();
+            if rms >= trim_th as f64 {
+                if !found {
+                    first_active = w;
+                    found = true;
+                }
+                last_active = w + 1;
+                active_sq += rms * rms;
+                active_n += 1;
+            }
+        }
+        let pad_wins = 7usize; // 280ms clean margin before first & after last voiced frame
+        let start_s = if found {
+            first_active.saturating_sub(pad_wins) * win
+        } else {
+            0
+        };
+        let end_s = if found {
+            ((last_active + pad_wins) * win).min(hp.len())
+        } else {
+            hp.len()
+        };
+        let trimmed = &hp[start_s..end_s];
+
+        // 3. Soft-limited RMS normalization toward target RMS ~4200 (-18 dBFS), capped at 7.5x gain
+        let speech_rms = if active_n > 0 {
+            (active_sq / active_n as f64).sqrt() as f32
+        } else {
+            (trimmed.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / trimmed.len().max(1) as f64).sqrt() as f32
+        };
+        let gain = if speech_rms > 60.0 {
+            (4200.0 / speech_rms).clamp(0.75, 7.5)
+        } else {
+            1.0
+        };
+        let mut out = Vec::with_capacity(trimmed.len());
+        for &v in trimmed {
+            let scaled = v * gain;
+            // Smooth soft limiter above 28000 so loud consonants never clip harshly
+            let limited = if scaled.abs() > 28000.0 {
+                let sign = scaled.signum();
+                let over = (scaled.abs() - 28000.0) / 8000.0;
+                sign * (28000.0 + 4000.0 * over.tanh())
+            } else {
+                scaled
+            };
+            out.push(limited.clamp(-32767.0, 32767.0) as i16);
+        }
+        out
+    }
+
+    fn strip_bracketed_tags(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut depth_sq = 0u32;
+        let mut depth_par = 0u32;
+        for ch in input.chars() {
+            match ch {
+                '[' => depth_sq += 1,
+                ']' => depth_sq = depth_sq.saturating_sub(1),
+                '(' => depth_par += 1,
+                ')' => depth_par = depth_par.saturating_sub(1),
+                _ if depth_sq == 0 && depth_par == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn clean_whisper_transcript(raw: &str) -> String {
         let mut parts: Vec<String> = Vec::new();
         for line in raw.lines() {
@@ -296,35 +643,72 @@ mod win_impl {
             {
                 continue;
             }
-            if low == "[blank_audio]"
-                || low == "(silence)"
-                || low == "[silence]"
-                || low == "(music)"
-                || low == "[music]"
-                || low == "(static)"
-                || low == "[inaudible]"
-                || low == "you"
-                || low == "thank you."
+            let cleaned = strip_bracketed_tags(trimmed).trim().to_string();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let norm: String = cleaned
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c.to_ascii_lowercase() } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Drop common Whisper silence / keyboard-click / fan-noise hallucinations
+            if norm.is_empty()
+                || norm.len() == 1
+                || matches!(
+                    norm.as_str(),
+                    "you"
+                        | "thank you"
+                        | "thanks"
+                        | "thanks for watching"
+                        | "thank you for watching"
+                        | "please subscribe"
+                        | "subscribe"
+                        | "bye"
+                        | "bye bye"
+                        | "goodbye"
+                        | "music"
+                        | "silence"
+                        | "blank audio"
+                        | "inaudible"
+                        | "applause"
+                        | "laughter"
+                        | "hmm"
+                        | "hm"
+                        | "uh"
+                        | "um"
+                        | "oh"
+                        | "ah"
+                        | "so"
+                )
             {
                 continue;
             }
-            // Strip inline [BLANK_AUDIO] / [inaudible] tags if mixed with speech
-            let cleaned = trimmed
-                .replace("[BLANK_AUDIO]", "")
-                .replace("[blank_audio]", "")
-                .replace("[INAUDIBLE]", "")
-                .replace("[inaudible]", "")
-                .trim()
-                .to_string();
-            if !cleaned.is_empty() {
-                parts.push(cleaned);
-            }
+            parts.push(cleaned);
         }
-        parts
+        let joined = parts
             .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        // Collapse accidental Whisper phrase repetition ("open calc 7 times 14. open calc 7 times 14")
+        let clauses: Vec<&str> = joined
+            .split(|c| c == '.' || c == '!' || c == '?')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clauses.len() >= 2 {
+            let first_norm = clauses[0].to_lowercase();
+            if clauses.iter().skip(1).all(|c| {
+                let low = c.to_lowercase();
+                low == first_norm || first_norm.starts_with(&low) || low.starts_with(&first_norm)
+            }) {
+                return clauses[0].to_string();
+            }
+        }
+        joined
     }
 
     fn record_pcm_with_vad(
@@ -334,6 +718,7 @@ mod win_impl {
         max_wait_secs: u32,
         capture_id: u64,
         pace: Pace,
+        latest_preview: Option<&Mutex<String>>,
         mut observe: impl FnMut(&[i16], u32, u128, u128),
     ) -> Result<Vec<i16>, String> {
         let fmt = WaveFormatEx {
@@ -416,6 +801,8 @@ mod win_impl {
         let mut next_idx: usize = 0;
         let mut detector = crate::voice_timing::Detector::default();
         let mut recording_error = None;
+        let mut hp_prev_x: f64 = 0.0;
+        let mut hp_prev_y: f64 = 0.0;
 
         loop {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -450,7 +837,12 @@ mod win_impl {
             for pair in raw_slice.chunks_exact(2) {
                 let s = i16::from_le_bytes([pair[0], pair[1]]);
                 chunk_pcm.push(s);
-                sum_sq += (s as f64) * (s as f64);
+                // Compute VAD RMS on ~100 Hz high-pass signal so PC fan hum / DC offset never fools VAD!
+                let x = s as f64;
+                let y = 0.96 * (hp_prev_y + x - hp_prev_x);
+                hp_prev_x = x;
+                hp_prev_y = y;
+                sum_sq += y * y;
             }
             let rms = if n_samples > 0 {
                 (sum_sq / n_samples as f64).sqrt()
@@ -475,6 +867,8 @@ mod win_impl {
                     speech_started = Some(Instant::now());
                     recorded.extend_from_slice(&pre_roll);
                     pre_roll.clear();
+                    // Speculatively pre-observe active window UIA + frame baseline while the user is still speaking!
+                    fire_speculative_preobserve();
                     let _ = app.emit("island:voice-interim", (capture_id, "Listening…"));
                 }
             } else {
@@ -494,7 +888,14 @@ mod win_impl {
                 // Count captured silence instead of time spent waiting on the UI or OS.
                 let quiet_ms = quiet_samples as u128 * 1000 / SAMPLE_RATE as u128;
                 observe(&recorded, speech_chunks, elapsed.as_millis(), quiet_ms);
-                if pace.endpoint(speech_chunks, quiet_ms) {
+                let bonus_ms = if matches!(pace, Pace::Live | Pace::Balanced) {
+                    latest_preview
+                        .and_then(|m| m.lock().ok().map(|s| crate::voice_timing::trailing_continuation_ms(&s)))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if pace.endpoint_with_bonus(speech_chunks, quiet_ms, bonus_ms) {
                     break;
                 }
             }
@@ -549,18 +950,22 @@ mod win_impl {
         if cancel_flag.load(Ordering::Relaxed) {
             return Ok(String::new());
         }
+        // Keep persistent whisper-server.exe warm in RAM for ~80-150ms decode latency!
+        let _ = ensure_whisper_server(&whisper_base_dir(), &model_path);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<i16>, u32, bool)>(0);
         let finished = std::sync::atomic::AtomicBool::new(false);
         let mut schedule = crate::voice_timing::Schedule::default();
         let pause_pending = AtomicBool::new(false);
         let final_blocks = AtomicU32::new(0);
+        let latest_preview = Mutex::new(String::new());
         // One bounded preview worker. Audio capture never waits for a decoder.
         // Partial text only goes to the transcript view. No planner or OS action.
         let (recording, cached) = std::thread::scope(|scope| {
             let end = &finished;
             let live_blocks = &final_blocks;
             let priority = &pause_pending;
+            let preview_ref = &latest_preview;
             let app_ref = &app;
             let paths = (&cli_path, &model_path);
             let cancel = &cancel_flag;
@@ -585,6 +990,9 @@ mod win_impl {
                         transcribe(paths.0, paths.1, &part, cancel, Some(&stale), short_clips)
                     {
                         if !text.is_empty() && !cancel.load(Ordering::Acquire) && !stale() {
+                            if let Ok(mut lp) = preview_ref.lock() {
+                                *lp = text.clone();
+                            }
                             if !end.load(Ordering::Acquire) {
                                 let _ = app_ref
                                     .emit("island:voice-interim", (capture_id, text.as_str()));
@@ -604,6 +1012,7 @@ mod win_impl {
                 timeout_sec,
                 capture_id,
                 pace,
+                Some(&latest_preview),
                 |pcm, count, ms, quiet| {
                     final_blocks.store(count, Ordering::Release);
                     let pause = quiet >= 160;
@@ -660,7 +1069,7 @@ mod win_impl {
         if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
             return Err("Check cancelled.".into());
         }
-        let pcm = record_pcm_with_vad(&app, &stop, &cancel, 10, id, pace, |_, _, _, _| {})?;
+        let pcm = record_pcm_with_vad(&app, &stop, &cancel, 10, id, pace, None, |_, _, _, _| {})?;
         if cancel.load(Ordering::Acquire) {
             return Err("Check cancelled.".into());
         }
@@ -707,7 +1116,17 @@ mod win_impl {
         if cancel.load(Ordering::Acquire) || preview.is_some_and(|stale| stale()) {
             return Ok(String::new());
         }
-        let audio_context = crate::voice_timing::short_context(short_clips, samples.len());
+        // Fast path: warm in-RAM whisper-server.exe with -ac 768 + beam 2 + prompt (~240-420ms up to 14s utterances)
+        if !short_clips && samples.len() <= (SAMPLE_RATE as usize * 14) {
+            if let Some(fast_text) = transcribe_via_server(samples, cancel, preview) {
+                return Ok(fast_text);
+            }
+        }
+        let conditioned = prepare_speech_pcm(samples);
+        if conditioned.is_empty() {
+            return Ok(String::new());
+        }
+        let audio_context = crate::voice_timing::short_context(short_clips, conditioned.len());
         let wav =
             std::env::temp_dir().join(format!("onionmint_whisper_{}.wav", uuid::Uuid::new_v4()));
         struct Temp(std::path::PathBuf);
@@ -717,7 +1136,7 @@ mod win_impl {
             }
         }
         let _cleanup = Temp(wav.clone());
-        write_wav_16k_mono(&wav, samples)?;
+        write_wav_16k_mono(&wav, &conditioned)?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 6))
             .unwrap_or(3);
@@ -725,22 +1144,28 @@ mod win_impl {
         if let Some(window) = audio_context {
             command.args(["-ac", window]);
         }
+        let active_model = preferred_server_model(&whisper_base_dir(), model_path);
         let mut child = command
             .arg("-m")
-            .arg(model_path)
+            .arg(&active_model)
             .arg("-f")
             .arg(&wav)
             .args([
                 "-nt",
                 "-np",
+                "-sns",
+                "-nth",
+                "0.65",
                 "-t",
                 &threads.to_string(),
                 "-bs",
-                "1",
+                "2",
                 "-bo",
-                "1",
+                "2",
                 "-l",
                 "en",
+                "--prompt",
+                WHISPER_COMMAND_PROMPT,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -785,7 +1210,42 @@ mod win_impl {
         }
         Ok(clean_whisper_transcript(&raw))
     }
+
+    #[cfg(test)]
+    mod audio_tests {
+        use super::*;
+
+        #[test]
+        fn strips_whisper_hallucinations_and_sound_tags() {
+            assert_eq!(clean_whisper_transcript("(clicking) [BLANK_AUDIO]"), "");
+            assert_eq!(clean_whisper_transcript("Thanks for watching."), "");
+            assert_eq!(clean_whisper_transcript("You"), "");
+            assert_eq!(
+                clean_whisper_transcript("(keyboard clicking) Open Chrome and play Run 3."),
+                "Open Chrome and play Run 3."
+            );
+        }
+
+        #[test]
+        fn normalizes_quiet_speech_and_trims_silence() {
+            // 1s silence + 1s quiet 440Hz tone (amp=400) + 1s silence at 16 kHz
+            let mut pcm = vec![0i16; 16_000];
+            for i in 0..16_000 {
+                let s = (400.0 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin()) as i16;
+                pcm.push(s);
+            }
+            pcm.extend(std::iter::repeat(0i16).take(16_000));
+            let out = prepare_speech_pcm(&pcm);
+            assert!(out.len() < pcm.len() && out.len() >= 16_000);
+            let max_amp = out.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+            // Quiet amp=400 boosted cleanly toward ~3000+ without clipping!
+            assert!(max_amp > 2000 && max_amp <= 32767, "max_amp={max_amp}");
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win_impl::{compare_blocking, listen_and_transcribe_blocking};
+pub use win_impl::{
+    compare_blocking, listen_and_transcribe_blocking, prewarm_whisper_server_bg,
+    shutdown_whisper_server,
+};

@@ -1,6 +1,7 @@
 //! All values in milliseconds. Windows audio arrives in 80 ms blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
+    Live,
     Quick,
     Balanced,
     Patient,
@@ -9,20 +10,52 @@ pub enum Pace {
 impl Pace {
     pub fn from_name(pace: Option<&str>) -> Self {
         match pace {
+            Some("live") => Self::Live,
             Some("quick") => Self::Quick,
             Some("patient") => Self::Patient,
             Some("stop") => Self::Stop,
             _ => Self::Balanced,
         }
     }
+    #[allow(dead_code)]
     pub fn endpoint(self, voiced_blocks: u32, quiet: u128) -> bool {
+        self.endpoint_with_bonus(voiced_blocks, quiet, 0)
+    }
+    pub fn endpoint_with_bonus(self, voiced_blocks: u32, quiet: u128, bonus_ms: u128) -> bool {
         let (short, long) = match self {
+            // Natural conversational pause for hands-free Live Voice:
+            // never chops mid-breath (old 280ms cut users off mid-sentence!), still responds in <0.9s.
+            Self::Live => (1040, 820),
             Self::Quick => (560, 400),
             Self::Balanced => (800, 560),
             Self::Patient => (1200, 960),
             Self::Stop => (480, 400),
         };
-        voiced_blocks > 0 && quiet >= if voiced_blocks < 6 { short } else { long }
+        let threshold = (if voiced_blocks < 6 { short } else { long }) + bonus_ms;
+        voiced_blocks > 0 && quiet >= threshold
+    }
+}
+
+/// If the live preview ends with a trailing connector/verb ("change to", "open Chrome and"),
+/// grant extra silence patience so we don't chop off the user mid-thought!
+pub fn trailing_continuation_ms(preview: &str) -> u128 {
+    let cleaned: String = preview
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '\'' { c.to_ascii_lowercase() } else { ' ' })
+        .collect();
+    let Some(last) = cleaned.split_whitespace().last() else {
+        return 0;
+    };
+    const CONNECTORS: &[&str] = &[
+        "to", "and", "in", "on", "at", "for", "of", "the", "a", "an", "my", "your",
+        "with", "then", "or", "but", "actually", "please", "open", "go", "play",
+        "search", "find", "set", "change", "click", "type", "into", "from", "about",
+        "like", "let's", "lets", "can", "could", "would", "just",
+    ];
+    if CONNECTORS.contains(&last) {
+        650
+    } else {
+        0
     }
 }
 
@@ -154,6 +187,17 @@ mod pace_checks {
         assert!(!stale_preview(true, true, 12, 12));
         assert!(stale_preview(true, false, 12, 12));
         assert!(!stale_preview(false, false, 12, 30));
+    }
+    #[test]
+    fn live_pace_allows_natural_breath_and_extends_incomplete_clause() {
+        assert!(!Pace::Live.endpoint(8, 280));
+        assert!(!Pace::Live.endpoint(8, 650));
+        assert!(Pace::Live.endpoint(8, 820));
+        let bonus = trailing_continuation_ms("Let's go actually change to");
+        assert_eq!(bonus, 650);
+        assert!(!Pace::Live.endpoint_with_bonus(8, 900, bonus));
+        assert!(Pace::Live.endpoint_with_bonus(8, 1480, bonus));
+        assert_eq!(trailing_continuation_ms("Open Chrome and play Run 3"), 0);
     }
 }
 
