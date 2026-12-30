@@ -1077,6 +1077,8 @@ namespace ErgoGridTray
         // UI Controls
         private Panel pnlOverview;
         private Panel pnlOnboarding;
+        private Panel pnlOnboardStep1;
+        private Panel pnlOnboardMulti;
         private Panel pnlCopilot;
         private Panel pnlProxy;
         private Panel pnlSettings;
@@ -1086,6 +1088,16 @@ namespace ErgoGridTray
         private PillButton btnOnboardLocalProxy;
         private PillButton btnOnboardSkip;
         private PillButton btnSwitchOnboardingMode;
+        private TextBox txtOnboardRoomCode;
+        private TextBox txtOnboardGuide;
+        private PillButton btnDevTabWin;
+        private PillButton btnDevTabMacLin;
+        private PillButton btnDevTabOs;
+        private PillButton btnOnboardCopyCode;
+        private PillButton btnOnboardCopyCmd;
+        private PillButton btnOnboardOpenGuide;
+        private int onboardDeviceTab = 0;
+        private bool onboardShowMulti = false;
         private Label lblLiveTokPerSec;
         private Label lblEstUsdPerHour;
         private VramMeterPanel pnlVramBar;
@@ -2594,7 +2606,15 @@ namespace ErgoGridTray
             activeTabIndex = tabIndex;
             UpdateRouteLabel();
             bool showOnboard = (tabIndex == 0 && !onboardingCompleted && pnlOnboarding != null);
-            if (pnlOnboarding != null) pnlOnboarding.Visible = showOnboard;
+            if (pnlOnboarding != null)
+            {
+                pnlOnboarding.Visible = showOnboard;
+                if (showOnboard)
+                {
+                    if (pnlOnboardStep1 != null) pnlOnboardStep1.Visible = !onboardShowMulti;
+                    if (pnlOnboardMulti != null) pnlOnboardMulti.Visible = onboardShowMulti;
+                }
+            }
             if (pnlOverview != null) pnlOverview.Visible = (tabIndex == 0 && !showOnboard);
             if (pnlProxy != null) pnlProxy.Visible = (tabIndex == 1);
             if (pnlSettings != null) pnlSettings.Visible = (tabIndex == 2);
@@ -2608,6 +2628,109 @@ namespace ErgoGridTray
             if (tabIndex == 1) { SyncProxyUiVisuals(); UpdateSnippetPreview(selectedSnippetKind,false); }
             if (tabIndex == 2 && preferencePages[2].Visible) RefreshCacheSizeReadout();
             if (tabIndex == 3) SyncCopilotUiVisuals();
+        }
+
+        private static readonly string[] RoomWordBank = new string[] {
+            "amber", "aspen", "atlas", "birch", "bison", "cedar", "cider", "cloud",
+            "cobalt", "coral", "crane", "creek", "delta", "ember", "falcon", "flint",
+            "forest", "frost", "glade", "grove", "harbor", "hazel", "ivory", "jasper",
+            "juniper", "kayak", "larch", "laurel", "linen", "lotus", "maple", "meadow",
+            "mint", "moss", "nebula", "olive", "onyx", "orchid", "osprey", "otter",
+            "pebble", "pepper", "pine", "plume", "prism", "pulse", "quartz", "raven",
+            "ridge", "river", "robin", "saffron", "sage", "sequoia", "sierra", "silver",
+            "slate", "spruce", "summit", "timber", "topaz", "velvet", "willow", "zephyr"
+        };
+
+        private static string GenerateAnonymousRoomCode()
+        {
+            byte[] buf = new byte[6];
+            using (var rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buf);
+            }
+            string[] words = new string[6];
+            for (int i = 0; i < 6; i++)
+            {
+                words[i] = RoomWordBank[buf[i] % RoomWordBank.Length];
+            }
+            return String.Join("-", words);
+        }
+
+        private void ShowOnboardingMultiStep(bool showMulti)
+        {
+            onboardShowMulti = showMulti;
+            if (pnlOnboardStep1 != null) pnlOnboardStep1.Visible = !showMulti;
+            if (pnlOnboardMulti != null) pnlOnboardMulti.Visible = showMulti;
+            if (showMulti)
+            {
+                if (btnOnboardCopyCode != null) btnOnboardCopyCode.Text = "Copy";
+                if (btnOnboardCopyCmd != null) btnOnboardCopyCmd.Text = "Copy setup steps";
+                RefreshOnboardingDeviceGuide();
+            }
+        }
+
+        private void SelectOnboardingDeviceTab(int idx)
+        {
+            onboardDeviceTab = (idx < 0 || idx > 2) ? 0 : idx;
+            if (btnDevTabWin != null) StyleButton(btnDevTabWin, onboardDeviceTab == 0);
+            if (btnDevTabMacLin != null) StyleButton(btnDevTabMacLin, onboardDeviceTab == 1);
+            if (btnDevTabOs != null) StyleButton(btnDevTabOs, onboardDeviceTab == 2);
+            if (btnOnboardCopyCmd != null)
+            {
+                btnOnboardCopyCmd.Text = onboardDeviceTab == 1 ? "Copy install command" : (onboardDeviceTab == 2 ? "Copy OS ISO URL" : "Copy setup steps");
+            }
+            if (btnOnboardOpenGuide != null)
+            {
+                btnOnboardOpenGuide.Text = onboardDeviceTab == 2 ? "Open onionmint.com/os" : "Open onionmint.com";
+            }
+            RefreshOnboardingDeviceGuide();
+        }
+
+        private void RefreshOnboardingDeviceGuide()
+        {
+            if (txtOnboardGuide == null) return;
+            string codeVal = (txtOnboardRoomCode != null && !String.IsNullOrWhiteSpace(txtOnboardRoomCode.Text))
+                ? txtOnboardRoomCode.Text.Trim()
+                : "<your-6-word-room-code>";
+            if (onboardDeviceTab == 0)
+            {
+                txtOnboardGuide.Text =
+                    "1) On your 2nd Windows PC / laptop, download OnionMint at https://onionmint.com\r\n" +
+                    "2) Open Tray -> click 'Enter code ->' and paste: " + codeVal + "\r\n" +
+                    "3) Click Save & Start Sharing. Both PCs pool VRAM/RAM automatically (and power Split-Brain Island!).";
+            }
+            else if (onboardDeviceTab == 1)
+            {
+                txtOnboardGuide.Text =
+                    "Run this 1-line setup on your Mac, Linux PC, or Chromebook:\r\n" +
+                    "curl -fsSL https://onionmint.com/api/scripts/install.sh | bash -s -- --room \"" + codeVal + "\"\r\n" +
+                    "Joins your private room automatically — zero email, zero config files.";
+            }
+            else
+            {
+                txtOnboardGuide.Text =
+                    "Turn an idle laptop or old tower into a dedicated ~98% RAM AI blade:\r\n" +
+                    "1) Download the live ISO at https://onionmint.com/os (zero-upload in-browser patching)\r\n" +
+                    "2) Enter room code '" + codeVal + "', flash to USB, and boot — joins your room on startup!";
+            }
+        }
+
+        private string GetOnboardingCopyCommand()
+        {
+            string codeVal = (txtOnboardRoomCode != null && !String.IsNullOrWhiteSpace(txtOnboardRoomCode.Text))
+                ? txtOnboardRoomCode.Text.Trim()
+                : "";
+            if (onboardDeviceTab == 1)
+            {
+                return String.IsNullOrWhiteSpace(codeVal)
+                    ? "curl -fsSL https://onionmint.com/api/scripts/install.sh | bash"
+                    : "curl -fsSL https://onionmint.com/api/scripts/install.sh | bash -s -- --room \"" + codeVal + "\"";
+            }
+            if (onboardDeviceTab == 2)
+            {
+                return "https://onionmint.com/os";
+            }
+            return txtOnboardGuide != null ? txtOnboardGuide.Text : "https://onionmint.com";
         }
 
         private static string FormatBytesHuman(long bytes)
@@ -3525,7 +3648,7 @@ namespace ErgoGridTray
 
 
             // ================================================================
-            // VIEW 1A: 1-SCREEN ONBOARDING MODE CHOOSER (R2b)
+            // VIEW 1A: PRE-TRAY 2-STEP MULTI-DEVICE & 1-PC SETUP TUTORIAL
             // ================================================================
             pnlOnboarding = new Panel();
             pnlOnboarding.SetBounds(S(0), S(88), S(468), S(516));
@@ -3533,54 +3656,126 @@ namespace ErgoGridTray
             pnlOnboarding.Visible = !onboardingCompleted;
             this.Controls.Add(pnlOnboarding);
 
+            // Step 1: Ask 1 PC vs Multi-Device (before entering Tray)
+            pnlOnboardStep1 = new Panel();
+            pnlOnboardStep1.SetBounds(S(0), S(0), S(468), S(516));
+            pnlOnboardStep1.BackColor = Canvas;
+            pnlOnboardStep1.Visible = true;
+            pnlOnboarding.Controls.Add(pnlOnboardStep1);
+
             Label lblOnboardTitle = new Label();
-            lblOnboardTitle.SetBounds(S(20), S(16), S(428), S(28));
+            lblOnboardTitle.SetBounds(S(20), S(12), S(428), S(28));
             lblOnboardTitle.BackColor = Color.Transparent;
             lblOnboardTitle.ForeColor = Color.FromArgb(245, 245, 245);
-            lblOnboardTitle.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
+            lblOnboardTitle.Font = new Font("Segoe UI", 13.0f, FontStyle.Bold);
             lblOnboardTitle.TextAlign = ContentAlignment.MiddleCenter;
-            lblOnboardTitle.Text = "Choose a mode";
-            pnlOnboarding.Controls.Add(lblOnboardTitle);
+            lblOnboardTitle.Text = "Set up your OnionMint devices";
+            pnlOnboardStep1.Controls.Add(lblOnboardTitle);
 
             Label lblOnboardSub = new Label();
-            lblOnboardSub.SetBounds(S(20), S(46), S(428), S(32));
+            lblOnboardSub.SetBounds(S(20), S(42), S(428), S(32));
             lblOnboardSub.BackColor = Color.Transparent;
             lblOnboardSub.ForeColor = Color.FromArgb(161, 161, 166);
-            lblOnboardSub.Font = new Font("Segoe UI", 8.5f);
+            lblOnboardSub.Font = new Font("Segoe UI", 8.4f);
             lblOnboardSub.TextAlign = ContentAlignment.MiddleCenter;
-            lblOnboardSub.Text = "Choose how this PC contributes. You can switch modes anytime.";
-            pnlOnboarding.Controls.Add(lblOnboardSub);
+            lblOnboardSub.Text = "Pool spare PCs to run bigger LLMs locally, or start with just this PC.\r\nZero email required — private rooms use anonymous 6-word codes.";
+            pnlOnboardStep1.Controls.Add(lblOnboardSub);
 
+            // Card 1: Multi-device setup (Recommended)
+            RoundedCardPanel cardOnboardRoom = new RoundedCardPanel();
+            cardOnboardRoom.SetBounds(S(20), S(82), S(428), S(142));
+            cardOnboardRoom.CornerRadius = S(12);
+            cardOnboardRoom.FillColor = Surface;
+            cardOnboardRoom.BorderColor = Color.FromArgb(46, 76, 58);
+            pnlOnboardStep1.Controls.Add(cardOnboardRoom);
+
+            Label lblObMultiTitle = new Label();
+            lblObMultiTitle.SetBounds(S(16), S(10), S(396), S(22));
+            lblObMultiTitle.BackColor = Color.Transparent;
+            lblObMultiTitle.ForeColor = Mint;
+            lblObMultiTitle.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
+            lblObMultiTitle.Text = "Connect multiple devices  ·  Recommended";
+            cardOnboardRoom.Controls.Add(lblObMultiTitle);
+
+            Label lblObMultiDesc = new Label();
+            lblObMultiDesc.UseMnemonic = false;
+            lblObMultiDesc.SetBounds(S(16), S(36), S(396), S(52));
+            lblObMultiDesc.BackColor = Color.Transparent;
+            lblObMultiDesc.ForeColor = Color.FromArgb(186, 186, 192);
+            lblObMultiDesc.Font = new Font("Segoe UI", 8.3f);
+            lblObMultiDesc.Text = "Link an extra laptop, old desktop, Mac, Linux machine, or OnionMint OS USB with a private 6-word code. Includes a step-by-step pairing guide.";
+            cardOnboardRoom.Controls.Add(lblObMultiDesc);
+
+            btnOnboardPrivateRoom = new PillButton();
+            StyleButton(btnOnboardPrivateRoom, true);
+            btnOnboardPrivateRoom.SetBounds(S(16), S(96), S(396), S(34));
+            btnOnboardPrivateRoom.Text = "Connect another device  ->";
+            btnOnboardPrivateRoom.Click += (s, e) => {
+                if (txtOnboardRoomCode != null)
+                {
+                    string existing = !String.IsNullOrWhiteSpace(roomCode) ? roomCode.Trim() : txtOnboardRoomCode.Text.Trim();
+                    if (String.IsNullOrWhiteSpace(existing)) existing = GenerateAnonymousRoomCode();
+                    txtOnboardRoomCode.Text = existing;
+                }
+                ShowOnboardingMultiStep(true);
+            };
+            cardOnboardRoom.Controls.Add(btnOnboardPrivateRoom);
+
+            // Card 2: Single-device (1 PC) — Local Proxy or Public Pool
             RoundedCardPanel cardOnboardAuto = new RoundedCardPanel();
-            cardOnboardAuto.SetBounds(S(20), S(88), S(428), S(116));
+            cardOnboardAuto.SetBounds(S(20), S(234), S(428), S(130));
             cardOnboardAuto.CornerRadius = S(12);
             cardOnboardAuto.FillColor = Surface;
-            cardOnboardAuto.BorderColor = Color.FromArgb(46, 76, 58);
-            pnlOnboarding.Controls.Add(cardOnboardAuto);
+            cardOnboardAuto.BorderColor = Color.FromArgb(42, 42, 46);
+            pnlOnboardStep1.Controls.Add(cardOnboardAuto);
 
-            Label lblOb1Title = new Label();
-            lblOb1Title.SetBounds(S(16), S(10), S(396), S(22));
-            lblOb1Title.BackColor = Color.Transparent;
-            lblOb1Title.ForeColor = Mint;
-            lblOb1Title.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
-            lblOb1Title.Text = "Public pool";
-            cardOnboardAuto.Controls.Add(lblOb1Title);
+            Label lblObSingleTitle = new Label();
+            lblObSingleTitle.SetBounds(S(16), S(10), S(396), S(22));
+            lblObSingleTitle.BackColor = Color.Transparent;
+            lblObSingleTitle.ForeColor = Ink;
+            lblObSingleTitle.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
+            lblObSingleTitle.Text = "Just this device (1 PC)";
+            cardOnboardAuto.Controls.Add(lblObSingleTitle);
 
-            Label lblOb1Desc = new Label();
-            lblOb1Desc.SetBounds(S(16), S(34), S(396), S(32));
-            lblOb1Desc.BackColor = Color.Transparent;
-            lblOb1Desc.ForeColor = Color.FromArgb(180, 180, 186);
-            lblOb1Desc.Font = new Font("Segoe UI", 8.4f);
-            lblOb1Desc.Text = "Contribute compute to the public pool and earn for verified work.";
-            cardOnboardAuto.Controls.Add(lblOb1Desc);
+            Label lblObSingleDesc = new Label();
+            lblObSingleDesc.UseMnemonic = false;
+            lblObSingleDesc.SetBounds(S(16), S(36), S(396), S(38));
+            lblObSingleDesc.BackColor = Color.Transparent;
+            lblObSingleDesc.ForeColor = Color.FromArgb(180, 180, 186);
+            lblObSingleDesc.Font = new Font("Segoe UI", 8.3f);
+            lblObSingleDesc.Text = "Use this PC solo for local apps & OnionMint Island, or share idle compute in the public pool to earn.";
+            cardOnboardAuto.Controls.Add(lblObSingleDesc);
+
+            btnOnboardLocalProxy = new PillButton();
+            StyleButton(btnOnboardLocalProxy, false);
+            btnOnboardLocalProxy.SetBounds(S(16), S(82), S(192), S(34));
+            btnOnboardLocalProxy.Text = "Local PC & Island";
+            btnOnboardLocalProxy.Click += (s, e) => {
+                onboardingMode = "local_proxy";
+                onboardingCompleted = true;
+                onboardShowMulti = false;
+                localProxyEnabled = true;
+                if (localProxyPort <= 0) localProxyPort = 11442;
+                if (chkLocalProxyEnabled != null) chkLocalProxyEnabled.Checked = true;
+                if (txtLocalProxyPort != null) txtLocalProxyPort.Text = localProxyPort.ToString();
+                if (!isPreviewMode)
+                {
+                    SaveConfig();
+                    SyncLocalProxyState();
+                }
+                SwitchTrayTab(0);
+                SyncPrimaryToggleVisuals();
+            };
+            cardOnboardAuto.Controls.Add(btnOnboardLocalProxy);
 
             btnOnboardAutoPilot = new PillButton();
-            StyleButton(btnOnboardAutoPilot, true);
-            btnOnboardAutoPilot.SetBounds(S(16), S(72), S(396), S(32));
-            btnOnboardAutoPilot.Text = "Use public pool";
+            StyleButton(btnOnboardAutoPilot, false);
+            btnOnboardAutoPilot.SetBounds(S(220), S(82), S(192), S(34));
+            btnOnboardAutoPilot.Text = "Public pool (earn)";
             btnOnboardAutoPilot.Click += (s, e) => {
                 onboardingMode = "autopilot_earn";
                 onboardingCompleted = true;
+                onboardShowMulti = false;
                 pipelineSliceModel = "auto";
                 poolMode = "public";
                 roomCode = "";
@@ -3603,114 +3798,272 @@ namespace ErgoGridTray
             };
             cardOnboardAuto.Controls.Add(btnOnboardAutoPilot);
 
-            RoundedCardPanel cardOnboardRoom = new RoundedCardPanel();
-            cardOnboardRoom.SetBounds(S(20), S(214), S(428), S(116));
-            cardOnboardRoom.CornerRadius = S(12);
-            cardOnboardRoom.FillColor = Surface;
-            cardOnboardRoom.BorderColor = Color.FromArgb(42, 42, 46);
-            pnlOnboarding.Controls.Add(cardOnboardRoom);
+            // Card 3: Already have a room code from Device #1?
+            RoundedCardPanel cardOnboardJoin = new RoundedCardPanel();
+            cardOnboardJoin.SetBounds(S(20), S(374), S(428), S(82));
+            cardOnboardJoin.CornerRadius = S(12);
+            cardOnboardJoin.FillColor = Surface;
+            cardOnboardJoin.BorderColor = Color.FromArgb(42, 42, 46);
+            pnlOnboardStep1.Controls.Add(cardOnboardJoin);
 
-            Label lblOb2Title = new Label();
-            lblOb2Title.SetBounds(S(16), S(10), S(396), S(22));
-            lblOb2Title.BackColor = Color.Transparent;
-            lblOb2Title.ForeColor = Ink;
-            lblOb2Title.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
-            lblOb2Title.Text = "Friend room";
-            cardOnboardRoom.Controls.Add(lblOb2Title);
+            Label lblObJoinTitle = new Label();
+            lblObJoinTitle.SetBounds(S(16), S(12), S(268), S(20));
+            lblObJoinTitle.BackColor = Color.Transparent;
+            lblObJoinTitle.ForeColor = Ink;
+            lblObJoinTitle.Font = new Font("Segoe UI", 9.2f, FontStyle.Bold);
+            lblObJoinTitle.Text = "Joining a first PC or Friend Room?";
+            cardOnboardJoin.Controls.Add(lblObJoinTitle);
 
-            Label lblOb2Desc = new Label();
-            lblOb2Desc.SetBounds(S(16), S(34), S(396), S(32));
-            lblOb2Desc.BackColor = Color.Transparent;
-            lblOb2Desc.ForeColor = Color.FromArgb(180, 180, 186);
-            lblOb2Desc.Font = new Font("Segoe UI", 8.4f);
-            lblOb2Desc.Text = "Share compute with friends using a private six-word room code.";
-            cardOnboardRoom.Controls.Add(lblOb2Desc);
+            Label lblObJoinDesc = new Label();
+            lblObJoinDesc.UseMnemonic = false;
+            lblObJoinDesc.SetBounds(S(16), S(36), S(268), S(34));
+            lblObJoinDesc.BackColor = Color.Transparent;
+            lblObJoinDesc.ForeColor = Color.FromArgb(161, 161, 166);
+            lblObJoinDesc.Font = new Font("Segoe UI", 8.1f);
+            lblObJoinDesc.Text = "Paste a 6-word room code to link this device right away.";
+            cardOnboardJoin.Controls.Add(lblObJoinDesc);
 
-            btnOnboardPrivateRoom = new PillButton();
-            StyleButton(btnOnboardPrivateRoom, false);
-            btnOnboardPrivateRoom.SetBounds(S(16), S(72), S(396), S(32));
-            btnOnboardPrivateRoom.Text = "Set up a room";
-            btnOnboardPrivateRoom.Click += (s, e) => {
-                onboardingMode = "private_room";
+            PillButton btnOnboardJoinCode = new PillButton();
+            StyleButton(btnOnboardJoinCode, false);
+            btnOnboardJoinCode.SetBounds(S(292), S(24), S(120), S(34));
+            btnOnboardJoinCode.Text = "Enter code ->";
+            btnOnboardJoinCode.Click += (s, e) => {
+                if (txtOnboardRoomCode != null) txtOnboardRoomCode.Text = roomCode ?? "";
+                ShowOnboardingMultiStep(true);
+                try { if (txtOnboardRoomCode != null) txtOnboardRoomCode.Focus(); } catch { }
+            };
+            cardOnboardJoin.Controls.Add(btnOnboardJoinCode);
+
+            btnOnboardSkip = new PillButton();
+            StyleButton(btnOnboardSkip, false);
+            btnOnboardSkip.SetBounds(S(124), S(468), S(220), S(34));
+            btnOnboardSkip.Text = "Skip to Tray overview";
+            btnOnboardSkip.Click += (s, e) => {
                 onboardingCompleted = true;
-                poolMode = "room";
-                if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = 1;
-                if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = 1;
+                onboardShowMulti = false;
                 if (!isPreviewMode) SaveConfig();
-                SetPage(0);
-                SwitchTrayTab(2);
-                if (settingsCard != null && txtRoomCode != null)
+                SwitchTrayTab(0);
+            };
+            pnlOnboardStep1.Controls.Add(btnOnboardSkip);
+
+            // Step 2: Interactive Multi-Device Pairing Tutorial
+            pnlOnboardMulti = new Panel();
+            pnlOnboardMulti.SetBounds(S(0), S(0), S(468), S(516));
+            pnlOnboardMulti.BackColor = Canvas;
+            pnlOnboardMulti.Visible = false;
+            pnlOnboarding.Controls.Add(pnlOnboardMulti);
+
+            PillButton btnOnboardBack = new PillButton();
+            StyleButton(btnOnboardBack, false);
+            btnOnboardBack.SetBounds(S(20), S(12), S(74), S(30));
+            btnOnboardBack.Text = "<- Back";
+            btnOnboardBack.Click += (s, e) => { ShowOnboardingMultiStep(false); };
+            pnlOnboardMulti.Controls.Add(btnOnboardBack);
+
+            Label lblMultiHdr = new Label();
+            lblMultiHdr.SetBounds(S(102), S(10), S(346), S(24));
+            lblMultiHdr.BackColor = Color.Transparent;
+            lblMultiHdr.ForeColor = Color.FromArgb(245, 245, 245);
+            lblMultiHdr.Font = new Font("Segoe UI", 12.0f, FontStyle.Bold);
+            lblMultiHdr.Text = "Connect another device";
+            pnlOnboardMulti.Controls.Add(lblMultiHdr);
+
+            Label lblMultiSub = new Label();
+            lblMultiSub.SetBounds(S(102), S(34), S(346), S(20));
+            lblMultiSub.BackColor = Color.Transparent;
+            lblMultiSub.ForeColor = Color.FromArgb(161, 161, 166);
+            lblMultiSub.Font = new Font("Segoe UI", 8.1f);
+            lblMultiSub.Text = "Zero email · anonymous 6-word room · stays on your LAN/room";
+            pnlOnboardMulti.Controls.Add(lblMultiSub);
+
+            // Step 2 Card 1: Private 6-word room code
+            RoundedCardPanel cardStepCode = new RoundedCardPanel();
+            cardStepCode.SetBounds(S(20), S(62), S(428), S(98));
+            cardStepCode.CornerRadius = S(12);
+            cardStepCode.FillColor = Surface;
+            cardStepCode.BorderColor = Color.FromArgb(46, 76, 58);
+            pnlOnboardMulti.Controls.Add(cardStepCode);
+
+            Label lblStep1Cap = new Label();
+            lblStep1Cap.SetBounds(S(14), S(10), S(398), S(18));
+            lblStep1Cap.BackColor = Color.Transparent;
+            lblStep1Cap.ForeColor = Mint;
+            lblStep1Cap.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            lblStep1Cap.Text = "1. Your private 6-word room code (use on every device)";
+            cardStepCode.Controls.Add(lblStep1Cap);
+
+            txtOnboardRoomCode = new TextBox();
+            txtOnboardRoomCode.SetBounds(S(14), S(34), S(276), S(24));
+            txtOnboardRoomCode.BackColor = Canvas;
+            txtOnboardRoomCode.ForeColor = Ink;
+            txtOnboardRoomCode.BorderStyle = BorderStyle.FixedSingle;
+            txtOnboardRoomCode.Font = new Font("Consolas", 7.9f);
+            txtOnboardRoomCode.Text = !String.IsNullOrWhiteSpace(roomCode) ? roomCode : GenerateAnonymousRoomCode();
+            txtOnboardRoomCode.TextChanged += (s, e) => { RefreshOnboardingDeviceGuide(); };
+            cardStepCode.Controls.Add(txtOnboardRoomCode);
+
+            PillButton btnOnboardNewCode = new PillButton();
+            StyleButton(btnOnboardNewCode, false);
+            btnOnboardNewCode.SetBounds(S(296), S(32), S(54), S(28));
+            btnOnboardNewCode.Text = "New";
+            btnOnboardNewCode.Click += (s, e) => {
+                txtOnboardRoomCode.Text = GenerateAnonymousRoomCode();
+                RefreshOnboardingDeviceGuide();
+            };
+            cardStepCode.Controls.Add(btnOnboardNewCode);
+
+            btnOnboardCopyCode = new PillButton();
+            StyleButton(btnOnboardCopyCode, false);
+            btnOnboardCopyCode.SetBounds(S(356), S(32), S(58), S(28));
+            btnOnboardCopyCode.Text = "Copy";
+            btnOnboardCopyCode.Click += (s, e) => {
+                string codeNow = txtOnboardRoomCode.Text.Trim();
+                if (!String.IsNullOrWhiteSpace(codeNow))
                 {
-                    try
-                    {
-                        settingsCard.ScrollControlIntoView(txtRoomCode);
-                        txtRoomCode.Focus();
-                    }
-                    catch { }
+                    try { Clipboard.SetText(codeNow); } catch { }
+                    btnOnboardCopyCode.Text = "Copied!";
                 }
             };
-            cardOnboardRoom.Controls.Add(btnOnboardPrivateRoom);
+            cardStepCode.Controls.Add(btnOnboardCopyCode);
 
-            RoundedCardPanel cardOnboardProxy = new RoundedCardPanel();
-            cardOnboardProxy.SetBounds(S(20), S(340), S(428), S(116));
-            cardOnboardProxy.CornerRadius = S(12);
-            cardOnboardProxy.FillColor = Surface;
-            cardOnboardProxy.BorderColor = Color.FromArgb(42, 42, 46);
-            pnlOnboarding.Controls.Add(cardOnboardProxy);
+            Label lblStep1Hint = new Label();
+            lblStep1Hint.SetBounds(S(14), S(66), S(398), S(22));
+            lblStep1Hint.BackColor = Color.Transparent;
+            lblStep1Hint.ForeColor = Color.FromArgb(156, 156, 164);
+            lblStep1Hint.Font = new Font("Segoe UI", 7.9f);
+            lblStep1Hint.Text = "Keep this code private — only devices with this code can join your cluster.";
+            cardStepCode.Controls.Add(lblStep1Hint);
 
-            Label lblOb3Title = new Label();
-            lblOb3Title.SetBounds(S(16), S(10), S(396), S(22));
-            lblOb3Title.BackColor = Color.Transparent;
-            lblOb3Title.ForeColor = Ink;
-            lblOb3Title.Font = new Font("Segoe UI", 10.0f, FontStyle.Bold);
-            lblOb3Title.Text = "Local proxy";
-            cardOnboardProxy.Controls.Add(lblOb3Title);
+            // Step 2 Card 2: How to link Device #2 (Tabbed: Windows / Mac & Linux / Old PC USB OS)
+            RoundedCardPanel cardStepHow = new RoundedCardPanel();
+            cardStepHow.SetBounds(S(20), S(170), S(428), S(204));
+            cardStepHow.CornerRadius = S(12);
+            cardStepHow.FillColor = Surface;
+            cardStepHow.BorderColor = Color.FromArgb(42, 42, 46);
+            pnlOnboardMulti.Controls.Add(cardStepHow);
 
-            Label lblOb3Desc = new Label();
-            lblOb3Desc.UseMnemonic = false;
-            lblOb3Desc.SetBounds(S(16), S(34), S(396), S(32));
-            lblOb3Desc.BackColor = Color.Transparent;
-            lblOb3Desc.ForeColor = Color.FromArgb(180, 180, 186);
-            lblOb3Desc.Font = new Font("Segoe UI", 8.4f);
-            lblOb3Desc.Text = "Connect Cursor, VS Code or an OpenAI-compatible app on this PC.";
-            cardOnboardProxy.Controls.Add(lblOb3Desc);
+            Label lblStep2Cap = new Label();
+            lblStep2Cap.SetBounds(S(14), S(10), S(398), S(18));
+            lblStep2Cap.BackColor = Color.Transparent;
+            lblStep2Cap.ForeColor = Ink;
+            lblStep2Cap.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            lblStep2Cap.Text = "2. Follow the steps for your 2nd device";
+            cardStepHow.Controls.Add(lblStep2Cap);
 
-            btnOnboardLocalProxy = new PillButton();
-            StyleButton(btnOnboardLocalProxy, false);
-            btnOnboardLocalProxy.SetBounds(S(16), S(72), S(396), S(32));
-            btnOnboardLocalProxy.Text = "Enable local proxy";
-            btnOnboardLocalProxy.Click += (s, e) => {
-                onboardingMode = "local_proxy";
+            btnDevTabWin = new PillButton();
+            btnDevTabWin.SetBounds(S(14), S(34), S(128), S(26));
+            btnDevTabWin.Text = "Windows PC";
+            btnDevTabWin.Click += (s, e) => { SelectOnboardingDeviceTab(0); };
+            cardStepHow.Controls.Add(btnDevTabWin);
+
+            btnDevTabMacLin = new PillButton();
+            btnDevTabMacLin.SetBounds(S(148), S(34), S(132), S(26));
+            btnDevTabMacLin.Text = "Mac / Linux";
+            btnDevTabMacLin.Click += (s, e) => { SelectOnboardingDeviceTab(1); };
+            cardStepHow.Controls.Add(btnDevTabMacLin);
+
+            btnDevTabOs = new PillButton();
+            btnDevTabOs.SetBounds(S(286), S(34), S(128), S(26));
+            btnDevTabOs.Text = "Old PC (USB OS)";
+            btnDevTabOs.Click += (s, e) => { SelectOnboardingDeviceTab(2); };
+            cardStepHow.Controls.Add(btnDevTabOs);
+
+            txtOnboardGuide = new TextBox();
+            txtOnboardGuide.Multiline = true;
+            txtOnboardGuide.ReadOnly = true;
+            txtOnboardGuide.WordWrap = true;
+            txtOnboardGuide.BorderStyle = BorderStyle.FixedSingle;
+            txtOnboardGuide.BackColor = Canvas;
+            txtOnboardGuide.ForeColor = Color.FromArgb(224, 224, 230);
+            txtOnboardGuide.Font = new Font("Consolas", 8.1f);
+            txtOnboardGuide.SetBounds(S(14), S(68), S(400), S(88));
+            cardStepHow.Controls.Add(txtOnboardGuide);
+
+            btnOnboardCopyCmd = new PillButton();
+            StyleButton(btnOnboardCopyCmd, false);
+            btnOnboardCopyCmd.SetBounds(S(14), S(164), S(194), S(28));
+            btnOnboardCopyCmd.Text = "Copy setup steps";
+            btnOnboardCopyCmd.Click += (s, e) => {
+                string payload = GetOnboardingCopyCommand();
+                if (!String.IsNullOrWhiteSpace(payload))
+                {
+                    try { Clipboard.SetText(payload); } catch { }
+                    btnOnboardCopyCmd.Text = "Copied!";
+                }
+            };
+            cardStepHow.Controls.Add(btnOnboardCopyCmd);
+
+            btnOnboardOpenGuide = new PillButton();
+            StyleButton(btnOnboardOpenGuide, false);
+            btnOnboardOpenGuide.SetBounds(S(220), S(164), S(194), S(28));
+            btnOnboardOpenGuide.Text = "Open onionmint.com";
+            btnOnboardOpenGuide.Click += (s, e) => {
+                string targetUrl = (onboardDeviceTab == 2) ? "https://onionmint.com/os" : "https://onionmint.com";
+                try { Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true }); } catch { }
+            };
+            cardStepHow.Controls.Add(btnOnboardOpenGuide);
+
+            // Step 2 Card 3: Save & enter Tray
+            RoundedCardPanel cardStepGo = new RoundedCardPanel();
+            cardStepGo.SetBounds(S(20), S(384), S(428), S(72));
+            cardStepGo.CornerRadius = S(12);
+            cardStepGo.FillColor = Surface;
+            cardStepGo.BorderColor = Color.FromArgb(42, 42, 46);
+            pnlOnboardMulti.Controls.Add(cardStepGo);
+
+            Label lblStep3Cap = new Label();
+            lblStep3Cap.UseMnemonic = false;
+            lblStep3Cap.SetBounds(S(14), S(10), S(398), S(18));
+            lblStep3Cap.BackColor = Color.Transparent;
+            lblStep3Cap.ForeColor = Ink;
+            lblStep3Cap.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            lblStep3Cap.Text = "3. Ready to pool & launch OnionMint";
+            cardStepGo.Controls.Add(lblStep3Cap);
+
+            Label lblStep3Desc = new Label();
+            lblStep3Desc.UseMnemonic = false;
+            lblStep3Desc.SetBounds(S(14), S(32), S(398), S(32));
+            lblStep3Desc.BackColor = Color.Transparent;
+            lblStep3Desc.ForeColor = Color.FromArgb(166, 166, 174);
+            lblStep3Desc.Font = new Font("Segoe UI", 8.0f);
+            lblStep3Desc.Text = "Locks this PC to your private room and turns on localhost:11442 for OnionMint Island, Cursor, and local apps.";
+            cardStepGo.Controls.Add(lblStep3Desc);
+
+            PillButton btnOnboardMultiFinish = new PillButton();
+            StyleButton(btnOnboardMultiFinish, true);
+            btnOnboardMultiFinish.SetBounds(S(20), S(466), S(428), S(36));
+            btnOnboardMultiFinish.Text = "Save private room & open Tray  ->";
+            btnOnboardMultiFinish.Click += (s, e) => {
+                string codeFinal = txtOnboardRoomCode != null ? txtOnboardRoomCode.Text.Trim() : "";
+                if (String.IsNullOrWhiteSpace(codeFinal)) codeFinal = GenerateAnonymousRoomCode();
+                roomCode = codeFinal;
+                poolMode = "room";
+                onboardingMode = "private_room";
                 onboardingCompleted = true;
+                onboardShowMulti = false;
                 localProxyEnabled = true;
                 if (localProxyPort <= 0) localProxyPort = 11442;
+                if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = 1;
+                if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = 1;
+                if (txtRoomCode != null) txtRoomCode.Text = roomCode;
                 if (chkLocalProxyEnabled != null) chkLocalProxyEnabled.Checked = true;
                 if (txtLocalProxyPort != null) txtLocalProxyPort.Text = localProxyPort.ToString();
                 if (!isPreviewMode)
                 {
                     SaveConfig();
                     SyncLocalProxyState();
+                    if (mode != "paused")
+                    {
+                        StopPipelineStageProcess();
+                        SyncPipelineStageWithMode();
+                    }
                 }
-                SwitchTrayTab(1);
-                UpdateSnippetPreview("cursor", false);
-                SyncProxyUiVisuals();
-                if (txtProxyApiKey != null)
-                {
-                    try { txtProxyApiKey.Focus(); } catch { }
-                }
-            };
-            cardOnboardProxy.Controls.Add(btnOnboardLocalProxy);
-
-            btnOnboardSkip = new PillButton();
-            StyleButton(btnOnboardSkip, false);
-            btnOnboardSkip.SetBounds(S(124), S(466), S(220), S(34));
-            btnOnboardSkip.Text = "Back to overview";
-            btnOnboardSkip.Click += (s, e) => {
-                onboardingCompleted = true;
-                if (!isPreviewMode) SaveConfig();
                 SwitchTrayTab(0);
+                SyncPrimaryToggleVisuals();
             };
-            pnlOnboarding.Controls.Add(btnOnboardSkip);
+            pnlOnboardMulti.Controls.Add(btnOnboardMultiFinish);
+
+            SelectOnboardingDeviceTab(0);
 
             // ================================================================
             // VIEW 1: CALM OVERVIEW (Matches /worker & ChatGPT aesthetic)
@@ -3780,9 +4133,10 @@ namespace ErgoGridTray
             btnSwitchOnboardingMode = new PillButton();
             StyleButton(btnSwitchOnboardingMode, false);
             btnSwitchOnboardingMode.SetBounds(S(160), S(88), S(109), S(36));
-            btnSwitchOnboardingMode.Text = "Change mode";
+            btnSwitchOnboardingMode.Text = "Setup guide";
             btnSwitchOnboardingMode.Click += (s, e) => {
                 onboardingCompleted = false;
+                onboardShowMulti = false;
                 SwitchTrayTab(0);
             };
             pnlOverview.Controls.Add(btnSwitchOnboardingMode);
@@ -12272,10 +12626,15 @@ namespace ErgoGridTray
                         }
                     };
 
-                    // 0. Onboarding 1-Screen Mode Chooser
+                    // 0. Onboarding Step 1 (1 PC vs Multi-Device) + Step 2 (Multi-Device Pairing Guide)
                     f.onboardingCompleted = false;
+                    f.ShowOnboardingMultiStep(false);
                     f.SwitchTrayTab(false);
                     saveShot("tray_onboarding.png", f.pnlOnboarding);
+                    f.ShowOnboardingMultiStep(true);
+                    f.SelectOnboardingDeviceTab(0);
+                    saveShot("tray_onboarding_multi.png", f.pnlOnboarding);
+                    f.ShowOnboardingMultiStep(false);
 
                     // 1. Standby Overview
                     f.onboardingCompleted = true;
@@ -12404,8 +12763,13 @@ namespace ErgoGridTray
                         }
                     };
                     f.onboardingCompleted = false;
+                    f.ShowOnboardingMultiStep(false);
                     f.SwitchTrayTab(0);
-                    checkPanelLayout("onboarding",f);
+                    checkPanelLayout("onboarding-step1",f);
+                    f.ShowOnboardingMultiStep(true);
+                    f.SwitchTrayTab(0);
+                    checkPanelLayout("onboarding-multi",f);
+                    f.ShowOnboardingMultiStep(false);
                     f.onboardingCompleted = true;
                     for (int tab=0; tab<4; tab++)
                     {
