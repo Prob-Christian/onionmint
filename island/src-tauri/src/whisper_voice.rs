@@ -552,7 +552,7 @@ mod win_impl {
         // 2. Trim dead silence beyond 260ms pads using 40ms (640-sample) window energy
         let win = 640usize;
         let n_wins = hp.len() / win;
-        let trim_th = (peak * 0.075).max(160.0);
+        let trim_th = (peak * 0.025).clamp(110.0, 420.0);
         let mut first_active = 0usize;
         let mut last_active = n_wins;
         let mut active_sq = 0.0_f64;
@@ -571,14 +571,15 @@ mod win_impl {
                 active_n += 1;
             }
         }
-        let pad_wins = 7usize; // 280ms clean margin before first & after last voiced frame
+        let lead_pad_wins = 11usize; // 440ms generous leading margin so soft opening words ("Open...") never clip
+        let trail_pad_wins = 7usize; // 280ms clean trailing margin
         let start_s = if found {
-            first_active.saturating_sub(pad_wins) * win
+            first_active.saturating_sub(lead_pad_wins) * win
         } else {
             0
         };
         let end_s = if found {
-            ((last_active + pad_wins) * win).min(hp.len())
+            ((last_active + trail_pad_wins) * win).min(hp.len())
         } else {
             hp.len()
         };
