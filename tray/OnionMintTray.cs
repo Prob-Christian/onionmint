@@ -13,7 +13,9 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Speech.Recognition;
 using System.Speech.Synthesis;
 using System.Text;
@@ -974,6 +976,16 @@ namespace ErgoGridTray
         private volatile string currentStateLabel = "Standby";
         private volatile string connectionStatus = "Standby • Zero CPU/GPU used until you opt in";
         private bool isPreviewMode = false;
+        private bool isHeadless = false;
+        private int parentPid = 0;
+        private System.Windows.Forms.Timer parentWatchTimer = null;
+        private string trayUiToken = "";
+        private readonly object telemetryHistoryLock = new object();
+        private readonly List<double> tokHistory = new List<double>(28);
+        private double cachedCacheUsedGb = 0.0;
+        private DateTime lastCacheSizeProbeUtc = DateTime.MinValue;
+        private volatile bool cacheSizeProbeInFlight = false;
+        private volatile bool gpuInfoProbeInFlight = false;
         private double earnedCredits = 0.0;
         private double earnedUsd = 0.0;
         private double lastPingMs = 0.0;
@@ -1203,6 +1215,8 @@ namespace ErgoGridTray
         private volatile string latestRemoteVersion = "";
         private volatile string latestRemoteSha256 = "";
         private volatile string latestRemoteNotes = "";
+        private volatile string updateStatusText = "";
+        private volatile string updateErrorMessage = "";
         private System.Windows.Forms.Timer updatePollTimer;
 
         private const string RUN_REG_KEY = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1268,11 +1282,15 @@ namespace ErgoGridTray
             return "https://" + trimmed;
         }
 
-        public TrayControlForm(string[] args) : this(args, false) { }
+        public TrayControlForm(string[] args) : this(args, false, false, 0) { }
 
-        public TrayControlForm(string[] args, bool previewMode)
+        public TrayControlForm(string[] args, bool previewMode) : this(args, previewMode, false, 0) { }
+
+        public TrayControlForm(string[] args, bool previewMode, bool headlessMode, int parentPidArg)
         {
             isPreviewMode = previewMode;
+            isHeadless = headlessMode && !previewMode;
+            parentPid = parentPidArg > 0 ? parentPidArg : 0;
             ConfigureTls();
 
             workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".onionmint-worker");
@@ -1292,7 +1310,27 @@ namespace ErgoGridTray
                 {
                     string a = args[i];
                     if (String.IsNullOrWhiteSpace(a)) continue;
-                    if (a == "--enroll-token" && i + 1 < args.Length)
+                    if (a == "--headless")
+                    {
+                        isHeadless = true;
+                    }
+                    else if (a == "--parent-pid" && i + 1 < args.Length)
+                    {
+                        int parsedParent;
+                        if (Int32.TryParse(args[++i].Trim(), out parsedParent) && parsedParent > 0)
+                        {
+                            parentPid = parsedParent;
+                        }
+                    }
+                    else if (a.StartsWith("--parent-pid=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int parsedParent;
+                        if (Int32.TryParse(a.Substring("--parent-pid=".Length).Trim(), out parsedParent) && parsedParent > 0)
+                        {
+                            parentPid = parsedParent;
+                        }
+                    }
+                    else if (a == "--enroll-token" && i + 1 < args.Length)
                     {
                         enrollToken = args[++i].Trim();
                         changed = true;
@@ -1320,13 +1358,33 @@ namespace ErgoGridTray
                 if (changed) SaveConfig();
             }
 
+            if (isHeadless)
+            {
+                this.ShowInTaskbar = false;
+                this.WindowState = FormWindowState.Minimized;
+            }
             BuildUi();
             if (!isPreviewMode)
             {
-                BuildTray();
-                LogDiagnostic("info", "tray", "OnionMint Tray Agent initialized.");
+                InitTrayUiTokenFile();
+                if (isHeadless)
+                {
+                    IntPtr hForce = this.Handle;
+                    if (hForce == IntPtr.Zero)
+                    {
+                        LogDiagnostic("warn", "tray", "Headless form handle was zero during initialization.");
+                    }
+                }
+                else
+                {
+                    BuildTray();
+                }
+                LogDiagnostic("info", "tray", isHeadless ? "OnionMint Headless Tray Engine initialized." : "OnionMint Tray Agent initialized.");
 
                 SyncLocalProxyState();
+                TriggerGpuInfoProbeAsync();
+                TriggerVramProbeAsync();
+                TriggerCacheSizeProbeAsync();
 
                 uiTimer = new System.Windows.Forms.Timer();
                 uiTimer.Interval = 750;
@@ -1337,6 +1395,21 @@ namespace ErgoGridTray
                 gamePollTimer.Interval = 2000;
                 gamePollTimer.Tick += (gs, ge) => EvaluateGamerAutoPauseTick();
                 gamePollTimer.Start();
+
+                if (parentPid > 0)
+                {
+                    parentWatchTimer = new System.Windows.Forms.Timer();
+                    parentWatchTimer.Interval = 2000;
+                    parentWatchTimer.Tick += (ps, pe) => {
+                        if (shuttingDown) return;
+                        if (!IsProcessIdAlive(parentPid))
+                        {
+                            LogDiagnostic("info", "tray", "Parent PID " + parentPid + " exited; shutting down Tray engine.");
+                            ExitApplication();
+                        }
+                    };
+                    parentWatchTimer.Start();
+                }
 
                 workerThread = new Thread(BackgroundHeartbeatLoop);
                 workerThread.IsBackground = true;
@@ -1350,6 +1423,126 @@ namespace ErgoGridTray
                     CheckForUpdatesAsync(false);
                 };
                 updatePollTimer.Start();
+            }
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (isHeadless)
+            {
+                base.SetVisibleCore(false);
+                return;
+            }
+            base.SetVisibleCore(value);
+        }
+
+        private void InitTrayUiTokenFile()
+        {
+            if (isPreviewMode) return;
+            byte[] raw = new byte[32];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(raw);
+            }
+            StringBuilder hex = new StringBuilder(64);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                hex.Append(raw[i].ToString("x2", CultureInfo.InvariantCulture));
+            }
+            trayUiToken = hex.ToString();
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (String.IsNullOrWhiteSpace(localAppData))
+            {
+                localAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
+            }
+            string dir = Path.Combine(localAppData, "OnionMint");
+            Directory.CreateDirectory(dir);
+
+            SecurityIdentifier currentUser = null;
+            try
+            {
+                using (WindowsIdentity ident = WindowsIdentity.GetCurrent())
+                {
+                    if (ident != null) currentUser = ident.User;
+                }
+            }
+            catch { }
+
+            if (currentUser != null)
+            {
+                try
+                {
+                    DirectorySecurity dirSec = new DirectorySecurity();
+                    dirSec.SetAccessRuleProtection(true, false);
+                    dirSec.AddAccessRule(new FileSystemAccessRule(
+                        currentUser,
+                        FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None,
+                        AccessControlType.Allow));
+                    Directory.SetAccessControl(dir, dirSec);
+                }
+                catch (Exception ex)
+                {
+                    LogDiagnostic("warn", "auth", "Failed to apply directory ACL on OnionMint token dir: " + ex.Message);
+                }
+            }
+
+            string tokenPath = Path.Combine(dir, "tray_ui.token");
+            string tmpPath = Path.Combine(dir, "tray_ui.token.tmp." + Process.GetCurrentProcess().Id);
+            byte[] tokenBytes = Encoding.ASCII.GetBytes(trayUiToken);
+            using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(tokenBytes, 0, tokenBytes.Length);
+                fs.Flush(true);
+            }
+            if (currentUser != null)
+            {
+                try
+                {
+                    FileSecurity tmpSec = new FileSecurity();
+                    tmpSec.SetAccessRuleProtection(true, false);
+                    tmpSec.AddAccessRule(new FileSystemAccessRule(
+                        currentUser,
+                        FileSystemRights.FullControl,
+                        AccessControlType.Allow));
+                    File.SetAccessControl(tmpPath, tmpSec);
+                }
+                catch (Exception ex)
+                {
+                    LogDiagnostic("warn", "auth", "Failed to apply file ACL on temp tray_ui.token: " + ex.Message);
+                }
+            }
+            if (File.Exists(tokenPath))
+            {
+                try { File.Replace(tmpPath, tokenPath, null, true); }
+                catch
+                {
+                    File.Copy(tmpPath, tokenPath, true);
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
+            else
+            {
+                File.Move(tmpPath, tokenPath);
+            }
+            if (currentUser != null)
+            {
+                try
+                {
+                    FileSecurity finalSec = new FileSecurity();
+                    finalSec.SetAccessRuleProtection(true, false);
+                    finalSec.AddAccessRule(new FileSystemAccessRule(
+                        currentUser,
+                        FileSystemRights.FullControl,
+                        AccessControlType.Allow));
+                    File.SetAccessControl(tokenPath, finalSec);
+                }
+                catch (Exception ex)
+                {
+                    LogDiagnostic("warn", "auth", "Failed to apply file ACL on tray_ui.token: " + ex.Message);
+                }
             }
         }
 
@@ -1861,7 +2054,8 @@ namespace ErgoGridTray
             string gpuSummary = "CPU";
             try
             {
-                GpuInfo g = GetCachedGpuInfo();
+                GpuInfo g = cachedGpuInfo;
+                if (g == null) TriggerGpuInfoProbeAsync();
                 if (g != null && !String.IsNullOrEmpty(g.Name))
                 {
                     gpuSummary = g.Name + (g.VramMb > 0 ? String.Format(" ({0:F1} GB VRAM)", g.VramMb / 1024.0) : "");
@@ -2367,10 +2561,19 @@ namespace ErgoGridTray
         {
             if (updateChecking || updateDownloading || shuttingDown || isPreviewMode) return;
             updateChecking = true;
+            updateErrorMessage = "";
+            updateStatusText = "Checking for updates...";
             string baseUrl = coordinatorUrl;
             if (btnCheckUpdate != null && userInitiated)
             {
-                try { this.BeginInvoke((Action)(() => { btnCheckUpdate.Enabled = false; btnCheckUpdate.Text = "Checking…"; })); } catch { }
+                try
+                {
+                    if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke((Action)(() => { btnCheckUpdate.Enabled = false; btnCheckUpdate.Text = "Checking…"; }));
+                    }
+                }
+                catch { }
             }
 
             ThreadPool.QueueUserWorkItem(delegate(object state)
@@ -2418,44 +2621,56 @@ namespace ErgoGridTray
                     latestRemoteSha256 = rSha;
                     latestRemoteNotes = rNotes;
                     updateAvailable = hasUpdate;
+                    updateErrorMessage = "";
+                    updateStatusText = hasUpdate
+                        ? ("Update available: v" + rVer)
+                        : ("Up to date (v" + APP_VERSION + ")");
 
-                    this.BeginInvoke((Action)(() => {
-                        SyncUpdateBannerVisuals();
-                        if (hasUpdate)
-                        {
-                            if (!updateBalloonShown && trayIcon != null)
+                    if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke((Action)(() => {
+                            SyncUpdateBannerVisuals();
+                            if (hasUpdate)
                             {
-                                updateBalloonShown = true;
-                                trayIcon.ShowBalloonTip(3500, "OnionMint Update Ready (v" + rVer + ")", "Open OnionMint and click Update Available to install and restart.", ToolTipIcon.Info);
-                            }
-                            if (userInitiated)
-                            {
-                                string msg = "A new OnionMint Tray update (v" + rVer + ") is ready.\n\n"
-                                    + (String.IsNullOrEmpty(rNotes) ? "" : (rNotes + "\n\n"))
-                                    + "Download, verify SHA-256, and restart now?";
-                                if (MessageBox.Show(msg, "Update Available", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                                if (!updateBalloonShown && trayIcon != null && !isHeadless)
                                 {
-                                    DownloadAndApplyUpdateAsync();
+                                    updateBalloonShown = true;
+                                    trayIcon.ShowBalloonTip(3500, "OnionMint Update Ready (v" + rVer + ")", "Open OnionMint and click Update Available to install and restart.", ToolTipIcon.Info);
+                                }
+                                if (userInitiated && !isHeadless)
+                                {
+                                    string msg = "A new OnionMint Tray update (v" + rVer + ") is ready.\n\n"
+                                        + (String.IsNullOrEmpty(rNotes) ? "" : (rNotes + "\n\n"))
+                                        + "Download, verify SHA-256, and restart now?";
+                                    if (MessageBox.Show(msg, "Update Available", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                                    {
+                                        DownloadAndApplyUpdateAsync();
+                                    }
                                 }
                             }
-                        }
-                        else if (userInitiated)
-                        {
-                            MessageBox.Show("You're already running the latest OnionMint Tray (v" + APP_VERSION + ").", "Up to Date", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        }
-                    }));
+                            else if (userInitiated && !isHeadless)
+                            {
+                                MessageBox.Show("You're already running the latest OnionMint Tray (v" + APP_VERSION + ").", "Up to Date", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            }
+                        }));
+                    }
                 }
                 catch (Exception ex)
                 {
                     LogDiagnostic("warn", "updater", "Update check failed: " + ex.Message);
-                    if (userInitiated)
+                    updateErrorMessage = ex.Message;
+                    updateStatusText = "Update check failed";
+                    if (userInitiated && !isHeadless)
                     {
                         string errMsg = ex.Message;
                         try
                         {
-                            this.BeginInvoke((Action)(() => {
-                                MessageBox.Show("Could not check for updates: " + errMsg, "Update Check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                            }));
+                            if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                            {
+                                this.BeginInvoke((Action)(() => {
+                                    MessageBox.Show("Could not check for updates: " + errMsg, "Update Check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                                }));
+                            }
                         }
                         catch { }
                     }
@@ -2466,7 +2681,14 @@ namespace ErgoGridTray
                     if (onionBridge != null) { try { onionBridge.Dispose(); } catch { } }
                     if (btnCheckUpdate != null)
                     {
-                        try { this.BeginInvoke((Action)(() => { btnCheckUpdate.Enabled = true; btnCheckUpdate.Text = "Check for updates"; })); } catch { }
+                        try
+                        {
+                            if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                            {
+                                this.BeginInvoke((Action)(() => { btnCheckUpdate.Enabled = true; btnCheckUpdate.Text = "Check for updates"; }));
+                            }
+                        }
+                        catch { }
                     }
                 }
             });
@@ -2484,6 +2706,8 @@ namespace ErgoGridTray
             }
 
             updateDownloading = true;
+            updateErrorMessage = "";
+            updateStatusText = "Downloading update...";
             SyncUpdateBannerVisuals();
 
             ThreadPool.QueueUserWorkItem(delegate(object state)
@@ -2564,28 +2788,40 @@ namespace ErgoGridTray
                         + "del \"%~f0\" >NUL 2>&1\r\n";
                     File.WriteAllText(cmdPath, bat, Encoding.ASCII);
 
+                    updateStatusText = "Verified SHA-256; restarting...";
                     LogDiagnostic("info", "updater", "Verified SHA-256 update v" + latestRemoteVersion + "; applying and restarting.");
-                    this.BeginInvoke((Action)(() => {
-                        ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"");
-                        psi.CreateNoWindow = true;
-                        psi.UseShellExecute = false;
-                        psi.WindowStyle = ProcessWindowStyle.Hidden;
-                        Process.Start(psi);
-                        ExitApplication();
-                    }));
+                    if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke((Action)(() => {
+                            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"");
+                            psi.CreateNoWindow = true;
+                            psi.UseShellExecute = false;
+                            psi.WindowStyle = ProcessWindowStyle.Hidden;
+                            Process.Start(psi);
+                            ExitApplication();
+                        }));
+                    }
                 }
                 catch (Exception ex)
                 {
                     try { if (File.Exists(stagedNew)) File.Delete(stagedNew); } catch { }
                     LogDiagnostic("error", "updater", "Update install failed: " + ex.Message);
                     string errMsg = ex.Message;
+                    updateErrorMessage = errMsg;
+                    updateStatusText = "Update failed";
                     updateDownloading = false;
                     try
                     {
-                        this.BeginInvoke((Action)(() => {
-                            SyncUpdateBannerVisuals();
-                            MessageBox.Show("Update failed: " + errMsg, "OnionMint Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }));
+                        if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                        {
+                            this.BeginInvoke((Action)(() => {
+                                SyncUpdateBannerVisuals();
+                                if (!isHeadless)
+                                {
+                                    MessageBox.Show("Update failed: " + errMsg, "OnionMint Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                }
+                            }));
+                        }
                     }
                     catch { }
                 }
@@ -3387,6 +3623,8 @@ namespace ErgoGridTray
                 string cachePath = ResolveEffectivePipelineCacheDir(true);
                 long bytes = ComputeDirectorySizeBytes(cachePath);
                 double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+                cachedCacheUsedGb = gb;
+                lastCacheSizeProbeUtc = DateTime.UtcNow;
                 lblCacheSizeReadout.Text = String.Format(CultureInfo.InvariantCulture, "Cache used: {0:F2} GB", gb);
             }
             catch
@@ -4106,7 +4344,10 @@ namespace ErgoGridTray
                         SetPage(0);
                         SwitchTrayTab(true);
                         txtAccountKey.Focus();
-                        MessageBox.Show("Enter your 16-digit OnionMint Account Key first so your 70% compute earnings go to your wallet.", "Link Account Key", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (!isHeadless)
+                        {
+                            MessageBox.Show("Enter your 16-digit OnionMint Account Key first so your 70% compute earnings go to your wallet.", "Link Account Key", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
                         return;
                     }
                     mode = preferredPowerMode;
@@ -5061,6 +5302,7 @@ namespace ErgoGridTray
 
         private void ShowMainWindow()
         {
+            if (isHeadless) return;
             this.Show();
             this.WindowState = FormWindowState.Normal;
             this.Activate();
@@ -5074,7 +5316,10 @@ namespace ErgoGridTray
                 e.Cancel = true;
                 this.Hide();
                 if (animTimer != null && animTimer.Enabled) animTimer.Stop();
-                trayIcon.ShowBalloonTip(2500, "OnionMint Running in System Tray", "Smart-Idle & outbound WSS tunnel stay active in the background. Right-click the 'O' tray icon to quit anytime.", ToolTipIcon.Info);
+                if (trayIcon != null && !isHeadless)
+                {
+                    trayIcon.ShowBalloonTip(2500, "OnionMint Running in System Tray", "Smart-Idle & outbound WSS tunnel stay active in the background. Right-click the 'O' tray icon to quit anytime.", ToolTipIcon.Info);
+                }
                 return;
             }
             base.OnFormClosing(e);
@@ -5083,7 +5328,10 @@ namespace ErgoGridTray
         private void ExitApplication()
         {
             shuttingDown = true;
+            try { if (uiTimer != null) { uiTimer.Stop(); uiTimer.Dispose(); } } catch { }
             try { if (gamePollTimer != null) { gamePollTimer.Stop(); gamePollTimer.Dispose(); } } catch { }
+            try { if (parentWatchTimer != null) { parentWatchTimer.Stop(); parentWatchTimer.Dispose(); } } catch { }
+            try { if (updatePollTimer != null) { updatePollTimer.Stop(); updatePollTimer.Dispose(); } } catch { }
             lock (copilotPrewarmLock)
             {
                 if (copilotPrewarmCts != null) { try { copilotPrewarmCts.Cancel(); } catch { } }
@@ -5094,7 +5342,10 @@ namespace ErgoGridTray
             StopSdProcess();
             StopLlamaProcess();
             StopPipelineStageProcess();
-            trayIcon.Visible = false;
+            if (trayIcon != null)
+            {
+                try { trayIcon.Visible = false; } catch { }
+            }
             Application.Exit();
         }
 
@@ -5369,6 +5620,14 @@ namespace ErgoGridTray
                         {
                             estUsdPerHour = 0.0;
                         }
+                        lock (telemetryHistoryLock)
+                        {
+                            tokHistory.Add(Math.Round(liveTokPerSec, 1));
+                            while (tokHistory.Count > 24)
+                            {
+                                tokHistory.RemoveAt(0);
+                            }
+                        }
                     }
                 }
             }
@@ -5413,6 +5672,16 @@ namespace ErgoGridTray
                     "}}",
                     baseUrl, keyVal, sampleModel);
             }
+            if (kind == "claude")
+            {
+                return String.Format(
+                    "# Claude Code / OpenAI-compatible Local Proxy:\r\n" +
+                    "export OPENAI_BASE_URL=\"{0}\"\r\n" +
+                    "export OPENAI_API_KEY=\"{1}\"\r\n" +
+                    "# Recommended model: {2}\r\n" +
+                    "claude --model {2}",
+                    baseUrl, keyVal, sampleModel);
+            }
             if (kind == "python")
             {
                 return String.Format(
@@ -5455,9 +5724,1222 @@ namespace ErgoGridTray
             }
             ProxyFeedback(secret ? "Copy setup includes your private key or room code." : "Choose an app, then copy its setup.", false);
             if (!copyToClipboard) return;
-            if (secret && MessageBox.Show(this,"This setup includes your private API key or room code. Copy it to the clipboard?",
+            if (!isHeadless && secret && MessageBox.Show(this,"This setup includes your private API key or room code. Copy it to the clipboard?",
                 "Copy private setup",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             CopyProxyText(BuildToolSnippetText(selectedSnippetKind,true), "Setup");
+        }
+
+        private static Dictionary<string, string> ParseQueryString(string query)
+        {
+            Dictionary<string, string> dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (String.IsNullOrWhiteSpace(query)) return dict;
+            string q = query.TrimStart('?');
+            string[] parts = q.Split('&');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                if (String.IsNullOrEmpty(part)) continue;
+                int eq = part.IndexOf('=');
+                string k = eq >= 0 ? part.Substring(0, eq) : part;
+                string v = eq >= 0 ? part.Substring(eq + 1) : "";
+                try { k = Uri.UnescapeDataString(k.Replace('+', ' ')); } catch { }
+                try { v = Uri.UnescapeDataString(v.Replace('+', ' ')); } catch { }
+                if (!String.IsNullOrEmpty(k)) dict[k] = v;
+            }
+            return dict;
+        }
+
+        private string[] GetDiagnosticsFilteredLines(string filterMode, int limit)
+        {
+            int clampedLimit = Math.Max(1, Math.Min(500, limit));
+            string fm = String.IsNullOrWhiteSpace(filterMode) ? "all" : filterMode.Trim().ToLowerInvariant();
+            List<string> matched = new List<string>();
+            lock (_diagLock)
+            {
+                for (int i = 0; i < _diagBuffer.Count; i++)
+                {
+                    string ln = _diagBuffer[i];
+                    if (fm == "all")
+                    {
+                        matched.Add(ln);
+                    }
+                    else if (fm == "pipeline" && ln.IndexOf("[pipeline]", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        matched.Add(ln);
+                    }
+                    else if (fm == "errors" && (
+                        ln.IndexOf("[error]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("[warn]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("Traceback", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("Exception", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("Error:", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        matched.Add(ln);
+                    }
+                    else if (fm == "tunnel" && (
+                        ln.IndexOf("[tray]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("[auth]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("[update]", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        matched.Add(ln);
+                    }
+                    else if (fm == "gpu" && (
+                        ln.IndexOf("[gpu]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("[llm]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("[media]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("CUDA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ln.IndexOf("Vulkan", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        matched.Add(ln);
+                    }
+                }
+            }
+            if (matched.Count == 0) return new string[0];
+            int start = Math.Max(0, matched.Count - clampedLimit);
+            int count = matched.Count - start;
+            string[] outArr = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                outArr[i] = matched[start + i];
+            }
+            return outArr;
+        }
+
+        private void TriggerGpuInfoProbeAsync()
+        {
+            if (gpuInfoProbeInFlight || isPreviewMode || shuttingDown || cachedGpuInfo != null) return;
+            gpuInfoProbeInFlight = true;
+            ThreadPool.QueueUserWorkItem(delegate(object st)
+            {
+                try { GetCachedGpuInfo(); }
+                catch { }
+                finally { gpuInfoProbeInFlight = false; }
+            });
+        }
+
+        private void TriggerCacheSizeProbeAsync()
+        {
+            if (cacheSizeProbeInFlight || isPreviewMode || shuttingDown) return;
+            cacheSizeProbeInFlight = true;
+            lastCacheSizeProbeUtc = DateTime.UtcNow;
+            string cachePath = ResolveEffectivePipelineCacheDir(true);
+            ThreadPool.QueueUserWorkItem(delegate(object st)
+            {
+                try
+                {
+                    long bytes = ComputeDirectorySizeBytes(cachePath);
+                    cachedCacheUsedGb = Math.Round(bytes / (1024.0 * 1024.0 * 1024.0), 2);
+                }
+                catch { }
+                finally
+                {
+                    cacheSizeProbeInFlight = false;
+                }
+            });
+        }
+
+        private T RunOnUiThread<T>(Func<T> fn)
+        {
+            if (this.IsDisposed || this.Disposing || shuttingDown || !this.IsHandleCreated)
+            {
+                throw new InvalidOperationException("Tray form is shutting down or disposed.");
+            }
+            if (!this.InvokeRequired)
+            {
+                return fn();
+            }
+            return (T)this.Invoke(fn);
+        }
+
+        private Dictionary<string, object> BuildTrayStateSnapshot()
+        {
+            Dictionary<string, object> s = new Dictionary<string, object>();
+            s["app_version"] = APP_VERSION;
+            string curMode = mode ?? "paused";
+            s["sharing_mode"] = curMode;
+            s["preferred_power_mode"] = preferredPowerMode ?? "smart_idle";
+
+            bool pipeAlive = IsPipelineProcessAlive();
+            string statusVal = "standby";
+            if (curMode != "paused")
+            {
+                if (gamerPaused) statusVal = "gamer_paused";
+                else if ((activeTunnelPort > 0 && isVettedRpc) || pipeAlive) statusVal = "connected";
+                else statusVal = "connecting";
+            }
+            s["status"] = statusVal;
+
+            string bannerVal = "";
+            if (lblStatusBanner != null && !String.IsNullOrEmpty(lblStatusBanner.Text))
+            {
+                bannerVal = lblStatusBanner.Text;
+            }
+            else if (curMode == "paused")
+            {
+                bannerVal = "Compute sharing is off.";
+            }
+            else if (gamerPaused)
+            {
+                bannerVal = "Sharing paused for " + (String.IsNullOrEmpty(gamerPauseReason) ? "Fullscreen Game" : gamerPauseReason) + ".";
+            }
+            else
+            {
+                bannerVal = connectionStatus ?? "Standby";
+            }
+            s["status_banner"] = bannerVal;
+
+            string curPool = poolMode ?? "public";
+            string curRoom = (roomCode ?? "").Trim();
+            s["pool_mode"] = curPool;
+            s["room_configured"] = !String.IsNullOrWhiteSpace(curRoom);
+            s["room_code_masked"] = !String.IsNullOrWhiteSpace(curRoom) ? "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022" : "";
+            s["onboarding_completed"] = onboardingCompleted;
+            s["onboarding_mode"] = onboardingMode ?? "autopilot_earn";
+
+            s["vram_used_mb"] = liveVramUsedMb;
+            s["vram_total_mb"] = liveVramTotalMb;
+            s["vram_is_gpu"] = liveVramIsGpu;
+
+            GpuInfo g = cachedGpuInfo;
+            if (g == null)
+            {
+                TriggerGpuInfoProbeAsync();
+            }
+            s["gpu_name"] = (g != null && !String.IsNullOrEmpty(g.Name)) ? g.Name : "";
+            s["gpu_backend"] = (g != null && !String.IsNullOrEmpty(g.Backend)) ? g.Backend : "cpu";
+
+            s["cpu_pct"] = Math.Round(liveCpuPct, 1);
+            double ramUsedGb = 0.0;
+            double ramTotalGb = 0.0;
+            try
+            {
+                MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
+                if (GlobalMemoryStatusEx(mem) && mem.ullTotalPhys > 0UL)
+                {
+                    ramTotalGb = Math.Round(mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0), 1);
+                    ulong usedBytes = mem.ullTotalPhys > mem.ullAvailPhys ? (mem.ullTotalPhys - mem.ullAvailPhys) : 0UL;
+                    ramUsedGb = Math.Round(usedBytes / (1024.0 * 1024.0 * 1024.0), 1);
+                }
+            }
+            catch { }
+            s["ram_used_gb"] = ramUsedGb;
+            s["ram_total_gb"] = ramTotalGb;
+
+            s["tok_per_sec"] = Math.Round(liveTokPerSec, 1);
+            double[] histCopy;
+            lock (telemetryHistoryLock)
+            {
+                histCopy = tokHistory.ToArray();
+            }
+            s["tok_history"] = histCopy;
+
+            s["ping_ms"] = Math.Round(lastPingMs, 1);
+            s["idle_sec"] = (int)Math.Round(GetIdleSeconds());
+            s["idle_threshold_sec"] = idleThresholdSec;
+            s["power_cap_pct"] = activeTargetPct;
+            s["custom_cap_pct"] = customCapPct;
+            s["auto_pause_for_games"] = autoPauseForGames;
+            s["gamer_paused"] = gamerPaused;
+            s["gamer_pause_reason"] = gamerPauseReason ?? "";
+
+            s["earned_usd"] = Math.Round(earnedUsd, 4);
+            s["credits"] = Math.Round(earnedCredits, 2);
+            s["est_usd_per_hr"] = Math.Round(estUsdPerHour, 2);
+            s["slice_label"] = assignedSliceLabel ?? "Standby";
+
+            int sharePct = 0;
+            string shareLbl = payoutShareLabel ?? "--";
+            Match sm = Regex.Match(shareLbl, @"\d+");
+            if (sm.Success) Int32.TryParse(sm.Value, out sharePct);
+            s["share_pct"] = sharePct;
+            s["share_label"] = shareLbl;
+
+            s["active_models"] = GetActiveRunningModelsList().ToArray();
+            s["pipeline_slice_model"] = pipelineSliceModel ?? "auto";
+            s["dedicated_model_id"] = dedicatedModelId ?? "auto";
+            s["custom_hf_repo"] = customHfRepo ?? "";
+            s["hf_token_set"] = !String.IsNullOrWhiteSpace(hfToken);
+
+            bool srvRunning = false;
+            string routeGen = "";
+            List<Dictionary<string, object>> lanPeersList = new List<Dictionary<string, object>>();
+            List<Dictionary<string, object>> recentReqsList = new List<Dictionary<string, object>>();
+            lock (localProxyLock)
+            {
+                if (localProxyServer != null && localProxyServer.IsRunning)
+                {
+                    srvRunning = true;
+                    routeGen = localProxyServer.GetCurrentRouteGeneration();
+                    lanPeersList = localProxyServer.GetActiveLanPeersSnapshot();
+                    recentReqsList = localProxyServer.GetRecentRequestsSnapshot();
+                }
+            }
+            s["proxy_running"] = localProxyEnabled && srvRunning;
+            s["proxy_enabled"] = localProxyEnabled;
+            s["proxy_port"] = localProxyPort;
+            s["proxy_api_key_set"] = !String.IsNullOrWhiteSpace(localProxyApiKey);
+            s["proxy_error"] = localProxyErrorText ?? "";
+            s["route_generation"] = routeGen;
+
+            string coord = coordinatorUrl ?? "https://onionmint.com";
+            s["coordinator_url"] = coord;
+            s["tor_socks5"] = torSocks5Endpoint ?? "";
+            s["is_onion_route"] = IsOnionUrl(coord);
+
+            s["account_linked"] = IsValidAccountKey(accountWallet);
+            s["account_masked"] = MaskAccountKey(accountWallet);
+
+            string directSummary = "";
+            if (lanPeersList.Count > 0)
+            {
+                Dictionary<string, object> p0 = lanPeersList[0];
+                string ep0 = p0.ContainsKey("endpoint") && p0["endpoint"] != null ? Convert.ToString(p0["endpoint"]) : "";
+                string m0 = p0.ContainsKey("model_id") && p0["model_id"] != null ? Convert.ToString(p0["model_id"]) : "";
+                directSummary = !String.IsNullOrEmpty(m0) ? (ep0 + " (" + m0 + ")") : ep0;
+            }
+            s["direct_lan_peer"] = directSummary;
+            s["lan_peers"] = lanPeersList.ToArray();
+
+            if (lastCacheSizeProbeUtc == DateTime.MinValue || (DateTime.UtcNow - lastCacheSizeProbeUtc).TotalSeconds >= 15.0)
+            {
+                TriggerCacheSizeProbeAsync();
+            }
+            s["cache_dir"] = ResolveEffectivePipelineCacheDir(true);
+            s["cache_used_gb"] = Math.Round(cachedCacheUsedGb, 2);
+            s["cache_max_gb"] = pipelineMaxCacheGb;
+            s["min_free_os_gb"] = pipelineMinFreeOsGb;
+            s["cache_clearing"] = cacheClearInFlight;
+
+            s["auto_start"] = !isPreviewMode && IsAutoStartEnabled();
+            s["update_available"] = updateAvailable;
+            s["update_checking"] = updateChecking;
+            s["update_status"] = updateStatusText ?? "";
+            s["update_error"] = updateErrorMessage ?? "";
+            s["latest_version"] = latestRemoteVersion ?? "";
+            s["recent_requests"] = recentReqsList.ToArray();
+            return s;
+        }
+
+        private static bool TryParseActionBool(Dictionary<string, object> body, string key, out bool value)
+        {
+            value = false;
+            if (body == null || !body.ContainsKey(key) || body[key] == null) return false;
+            object raw = body[key];
+            if (raw is bool)
+            {
+                value = (bool)raw;
+                return true;
+            }
+            if (raw is string)
+            {
+                string s = ((string)raw).Trim().ToLowerInvariant();
+                if (s == "true" || s == "1") { value = true; return true; }
+                if (s == "false" || s == "0") { value = false; return true; }
+                return false;
+            }
+            return false;
+        }
+
+        private LocalOpenAiProxyServer.TrayControlHttpResult HandleTrayControlRequest(string method, string pathOnly, string queryStr, byte[] bodyBytes)
+        {
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 8 * 1024 * 1024;
+            try
+            {
+                if (String.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(pathOnly, "/_tray/state", StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, object> snap = BuildTrayStateSnapshot();
+                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                        StatusCode = 200,
+                        Reason = "OK",
+                        JsonBody = ser.Serialize(snap)
+                    };
+                }
+
+                if (String.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(pathOnly, "/_tray/snippets", StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, string> qp = ParseQueryString(queryStr);
+                    string toolRaw = qp.ContainsKey("tool") ? qp["tool"] : "cursor";
+                    string tool = String.IsNullOrWhiteSpace(toolRaw) ? "cursor" : toolRaw.Trim().ToLowerInvariant();
+                    if (tool != "cursor" && tool != "vscode" && tool != "claude" && tool != "python" && tool != "js")
+                    {
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 400,
+                            Reason = "Bad Request",
+                            JsonBody = "{\"error\":{\"message\":\"Unsupported tool snippet type.\",\"code\":\"invalid_tool\"}}"
+                        };
+                    }
+                    string revStr = qp.ContainsKey("reveal") ? (qp["reveal"] ?? "").Trim() : "0";
+                    bool reveal = (revStr == "1" || String.Equals(revStr, "true", StringComparison.OrdinalIgnoreCase));
+                    string text = BuildToolSnippetText(tool, reveal);
+                    Dictionary<string, object> resp = new Dictionary<string, object>();
+                    resp["ok"] = true;
+                    resp["tool"] = tool;
+                    resp["revealed"] = reveal;
+                    resp["endpoint"] = "http://localhost:" + localProxyPort + "/v1";
+                    resp["text"] = text;
+                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                        StatusCode = 200,
+                        Reason = "OK",
+                        JsonBody = ser.Serialize(resp)
+                    };
+                }
+
+                if (String.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(pathOnly, "/_tray/logs", StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, string> qp = ParseQueryString(queryStr);
+                    int limit = 120;
+                    if (qp.ContainsKey("limit"))
+                    {
+                        int parsedLim;
+                        if (Int32.TryParse(qp["limit"], out parsedLim))
+                        {
+                            limit = Math.Max(1, Math.Min(500, parsedLim));
+                        }
+                    }
+                    string filter = qp.ContainsKey("filter") ? (qp["filter"] ?? "all").Trim().ToLowerInvariant() : "all";
+                    if (filter != "all" && filter != "pipeline" && filter != "errors" && filter != "tunnel" && filter != "gpu")
+                    {
+                        filter = "all";
+                    }
+                    string[] lines = GetDiagnosticsFilteredLines(filter, limit);
+                    Dictionary<string, object> resp = new Dictionary<string, object>();
+                    resp["ok"] = true;
+                    resp["filter"] = filter;
+                    resp["status_strip"] = BuildDebuggerStatusStrip();
+                    resp["lines"] = lines;
+                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                        StatusCode = 200,
+                        Reason = "OK",
+                        JsonBody = ser.Serialize(resp)
+                    };
+                }
+
+                if (String.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(pathOnly, "/_tray/action", StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, object> body = null;
+                    try
+                    {
+                        string raw = (bodyBytes != null && bodyBytes.Length > 0) ? Encoding.UTF8.GetString(bodyBytes) : "{}";
+                        body = ser.Deserialize<Dictionary<string, object>>(raw);
+                    }
+                    catch
+                    {
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 400,
+                            Reason = "Bad Request",
+                            JsonBody = "{\"error\":{\"message\":\"Invalid JSON payload.\",\"code\":\"invalid_json\"}}"
+                        };
+                    }
+                    if (body == null) body = new Dictionary<string, object>();
+                    string action = GetDictString(body, "action", "").Trim().ToLowerInvariant();
+                    if (String.IsNullOrEmpty(action))
+                    {
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 400,
+                            Reason = "Bad Request",
+                            JsonBody = "{\"error\":{\"message\":\"Missing action field.\",\"code\":\"missing_action\"}}"
+                        };
+                    }
+
+                    // Outbound HTTP I/O must run on the request handler thread, never inside WinForms Invoke
+                    if (action == "inspect_hf")
+                    {
+                        string repo = GetDictString(body, "hf_repo", "").Trim();
+                        string quant = GetDictString(body, "quant", "auto").Trim();
+                        if (String.IsNullOrEmpty(quant)) quant = "auto";
+                        if (!Regex.IsMatch(repo, @"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z") ||
+                            !Regex.IsMatch(quant, @"^[A-Za-z0-9_.-]{1,32}\z"))
+                        {
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                StatusCode = 400,
+                                Reason = "Bad Request",
+                                JsonBody = "{\"error\":{\"message\":\"Enter owner/repository and a valid quantization.\",\"code\":\"invalid_model\"}}"
+                            };
+                        }
+                        string baseUrlNow = NormalizeHubUrl(coordinatorUrl);
+                        string socksNow = torSocks5Endpoint;
+                        TorSocks5LoopbackBridge onionBridge = null;
+                        try
+                        {
+                            string targetUrl = baseUrlNow.TrimEnd('/') + "/api/models/inspect-hf";
+                            if (IsOnionUrl(baseUrlNow))
+                            {
+                                onionBridge = TryStartOnionBridge(baseUrlNow, socksNow);
+                                if (onionBridge == null)
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 502,
+                                        Reason = "Bad Gateway",
+                                        JsonBody = "{\"error\":{\"message\":\"Tor SOCKS5 proxy unavailable for .onion coordinator.\",\"code\":\"tor_proxy_unavailable\"}}"
+                                    };
+                                }
+                                targetUrl = onionBridge.RewriteHttpUrl(targetUrl);
+                            }
+                            Dictionary<string, object> reqPayload = new Dictionary<string, object>();
+                            reqPayload["hf_repo"] = repo;
+                            reqPayload["quant"] = quant;
+                            byte[] reqBytes = Encoding.UTF8.GetBytes(ser.Serialize(reqPayload));
+                            HttpWebRequest hreq = (HttpWebRequest)WebRequest.Create(targetUrl);
+                            hreq.Method = "POST";
+                            hreq.ContentType = "application/json";
+                            hreq.ContentLength = reqBytes.Length;
+                            hreq.AllowAutoRedirect = false;
+                            hreq.Timeout = 25000;
+                            hreq.ReadWriteTimeout = 25000;
+                            using (Stream st = hreq.GetRequestStream())
+                            {
+                                st.Write(reqBytes, 0, reqBytes.Length);
+                            }
+                            using (HttpWebResponse hresp = (HttpWebResponse)hreq.GetResponse())
+                            using (StreamReader sr = new StreamReader(hresp.GetResponseStream(), Encoding.UTF8))
+                            {
+                                string respRaw = sr.ReadToEnd();
+                                Dictionary<string, object> parsed = null;
+                                try { parsed = ser.Deserialize<Dictionary<string, object>>(respRaw); } catch { }
+                                if (parsed == null) parsed = new Dictionary<string, object>();
+                                parsed["ok"] = true;
+                                if (!parsed.ContainsKey("quant")) parsed["quant"] = quant;
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 200,
+                                    Reason = "OK",
+                                    JsonBody = ser.Serialize(parsed)
+                                };
+                            }
+                        }
+                        catch (WebException wex)
+                        {
+                            string errMsg = wex.Message;
+                            int code = 502;
+                            HttpWebResponse hr = wex.Response as HttpWebResponse;
+                            if (hr != null)
+                            {
+                                code = (int)hr.StatusCode;
+                                try
+                                {
+                                    using (StreamReader srErr = new StreamReader(hr.GetResponseStream(), Encoding.UTF8))
+                                    {
+                                        string rawErr = srErr.ReadToEnd();
+                                        if (!String.IsNullOrWhiteSpace(rawErr))
+                                        {
+                                            Dictionary<string, object> ed = ser.Deserialize<Dictionary<string, object>>(rawErr);
+                                            if (ed != null && ed.ContainsKey("detail") && ed["detail"] != null)
+                                            {
+                                                errMsg = Convert.ToString(ed["detail"]);
+                                            }
+                                            else if (ed != null && ed.ContainsKey("message") && ed["message"] != null)
+                                            {
+                                                errMsg = Convert.ToString(ed["message"]);
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            Dictionary<string, object> errInner = new Dictionary<string, object>();
+                            errInner["message"] = errMsg;
+                            errInner["code"] = "inspect_hf_failed";
+                            Dictionary<string, object> errRoot = new Dictionary<string, object>();
+                            errRoot["error"] = errInner;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                StatusCode = (code >= 400 && code < 600) ? code : 502,
+                                Reason = "Bad Gateway",
+                                JsonBody = ser.Serialize(errRoot)
+                            };
+                        }
+                        catch (Exception ex)
+                        {
+                            Dictionary<string, object> errInner = new Dictionary<string, object>();
+                            errInner["message"] = ex.Message;
+                            errInner["code"] = "inspect_hf_failed";
+                            Dictionary<string, object> errRoot = new Dictionary<string, object>();
+                            errRoot["error"] = errInner;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                StatusCode = 502,
+                                Reason = "Bad Gateway",
+                                JsonBody = ser.Serialize(errRoot)
+                            };
+                        }
+                        finally
+                        {
+                            if (onionBridge != null) { try { onionBridge.Dispose(); } catch { } }
+                        }
+                    }
+
+                    if (action == "shutdown")
+                    {
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 200,
+                            Reason = "OK",
+                            JsonBody = "{\"ok\":true}",
+                            ShutdownAfterFlush = true
+                        };
+                    }
+
+                    if (action == "reveal_secret")
+                    {
+                        string field = GetDictString(body, "field", "").Trim().ToLowerInvariant();
+                        if (field != "account_key" && field != "room_code" && field != "proxy_api_key")
+                        {
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                StatusCode = 400,
+                                Reason = "Bad Request",
+                                JsonBody = "{\"error\":{\"message\":\"Invalid secret field.\",\"code\":\"invalid_field\"}}"
+                            };
+                        }
+                        string val = "";
+                        if (field == "account_key") val = (accountWallet == "default-household" ? "" : (accountWallet ?? ""));
+                        else if (field == "room_code") val = roomCode ?? "";
+                        else if (field == "proxy_api_key") val = localProxyApiKey ?? "";
+                        Dictionary<string, object> resp = new Dictionary<string, object>();
+                        resp["ok"] = true;
+                        resp["field"] = field;
+                        resp["value"] = val;
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 200,
+                            Reason = "OK",
+                            JsonBody = ser.Serialize(resp)
+                        };
+                    }
+
+                    return RunOnUiThread<LocalOpenAiProxyServer.TrayControlHttpResult>(() => {
+                        Dictionary<string, object> res = new Dictionary<string, object>();
+                        res["ok"] = true;
+
+                        if (action == "toggle_sharing")
+                        {
+                            bool wantEnable = (mode == "paused");
+                            if (body.ContainsKey("enabled"))
+                            {
+                                bool parsedEnable;
+                                if (!TryParseActionBool(body, "enabled", out parsedEnable))
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"enabled must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                wantEnable = parsedEnable;
+                            }
+                            if (wantEnable)
+                            {
+                                if (String.IsNullOrEmpty(preferredPowerMode) || preferredPowerMode == "paused")
+                                {
+                                    preferredPowerMode = "smart_idle";
+                                }
+                                mode = preferredPowerMode;
+                                MatchPowerSetting();
+                                SaveConfig();
+                                InterruptActiveTunnelSession();
+                                SyncPipelineStageWithMode();
+                            }
+                            else
+                            {
+                                mode = "paused";
+                                MatchPowerSetting();
+                                SaveConfig();
+                                InterruptActiveTunnelSession();
+                                StopRpcProcess();
+                                StopSdProcess();
+                                StopLlamaProcess();
+                                StopPipelineStageProcess();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["sharing_mode"] = mode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_power_mode")
+                        {
+                            string m = GetDictString(body, "mode", "").Trim();
+                            if (m != "smart_idle" && m != "always_eco" && m != "always_turbo" && m != "paused" && m != "custom_cap")
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"Invalid power mode.\",\"code\":\"invalid_mode\"}}"
+                                };
+                            }
+                            if (m != "paused") preferredPowerMode = m;
+                            mode = m;
+                            MatchPowerSetting();
+                            SaveConfig();
+                            if (mode == "paused")
+                            {
+                                InterruptActiveTunnelSession();
+                                StopRpcProcess();
+                                StopSdProcess();
+                                StopLlamaProcess();
+                                StopPipelineStageProcess();
+                            }
+                            else
+                            {
+                                SyncPipelineStageWithMode();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["sharing_mode"] = mode;
+                            res["preferred_power_mode"] = preferredPowerMode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_power_cap")
+                        {
+                            if (!body.ContainsKey("cap_pct") || body["cap_pct"] == null)
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"Missing cap_pct.\",\"code\":\"invalid_cap\"}}"
+                                };
+                            }
+                            int cap = 100;
+                            try { cap = Convert.ToInt32(body["cap_pct"]); }
+                            catch
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"Invalid cap_pct.\",\"code\":\"invalid_cap\"}}"
+                                };
+                            }
+                            customCapPct = Math.Max(10, Math.Min(100, cap));
+                            preferredPowerMode = "custom_cap";
+                            if (mode != "paused")
+                            {
+                                mode = "custom_cap";
+                            }
+                            MatchPowerSetting();
+                            SyncCapSliderVisuals();
+                            SaveConfig();
+                            res["custom_cap_pct"] = customCapPct;
+                            res["sharing_mode"] = mode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_idle_threshold")
+                        {
+                            int sec = 0;
+                            if (body.ContainsKey("idle_threshold_sec") && body["idle_threshold_sec"] != null)
+                            {
+                                try { sec = Convert.ToInt32(body["idle_threshold_sec"]); } catch { sec = 0; }
+                            }
+                            if (sec != 15 && sec != 120 && sec != 300)
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"idle_threshold_sec must be 15, 120, or 300.\",\"code\":\"invalid_threshold\"}}"
+                                };
+                            }
+                            idleThresholdSec = sec;
+                            if (cmbThreshold != null)
+                            {
+                                cmbThreshold.SelectedIndex = sec <= 20 ? 0 : (sec <= 130 ? 1 : 2);
+                            }
+                            SaveConfig();
+                            res["idle_threshold_sec"] = idleThresholdSec;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_auto_pause_games")
+                        {
+                            bool enabled;
+                            if (!TryParseActionBool(body, "enabled", out enabled))
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"enabled must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                };
+                            }
+                            bool changed = (autoPauseForGames != enabled);
+                            autoPauseForGames = enabled;
+                            if (chkAutoPauseGames != null) chkAutoPauseGames.Checked = enabled;
+                            if (!enabled && gamerPaused)
+                            {
+                                gamerPaused = false;
+                                gamerPauseReason = "";
+                            }
+                            SaveConfig();
+                            if (changed && mode != "paused")
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["auto_pause_for_games"] = autoPauseForGames;
+                            res["gamer_paused"] = gamerPaused;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_auto_start")
+                        {
+                            bool enabled;
+                            if (!TryParseActionBool(body, "enabled", out enabled))
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"enabled must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                };
+                            }
+                            SetAutoStart(enabled);
+                            bool actual = IsAutoStartEnabled();
+                            if (chkAutoStart != null) chkAutoStart.Checked = actual;
+                            res["auto_start"] = actual;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_pool_mode")
+                        {
+                            string pm = GetDictString(body, "pool_mode", "").Trim().ToLowerInvariant();
+                            if (pm != "public" && pm != "room")
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"pool_mode must be 'public' or 'room'.\",\"code\":\"invalid_pool_mode\"}}"
+                                };
+                            }
+                            poolMode = pm;
+                            if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = (pm == "room" ? 1 : 0);
+                            if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = (pm == "room" ? 1 : 0);
+                            UpdateRouteLabel();
+                            SaveConfig();
+                            InterruptActiveTunnelSession();
+                            if (mode != "paused")
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["pool_mode"] = poolMode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "generate_room_code")
+                        {
+                            bool activate = false;
+                            if (body.ContainsKey("activate"))
+                            {
+                                bool parsedAct;
+                                if (!TryParseActionBool(body, "activate", out parsedAct))
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"activate must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                activate = parsedAct;
+                            }
+                            string code = GenerateAnonymousRoomCode();
+                            roomCode = code;
+                            if (txtRoomCode != null) txtRoomCode.Text = code;
+                            if (txtOnboardRoomCode != null) txtOnboardRoomCode.Text = code;
+                            if (activate)
+                            {
+                                poolMode = "room";
+                                if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = 1;
+                                if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = 1;
+                            }
+                            UpdateRouteLabel();
+                            SaveConfig();
+                            res["room_code"] = code;
+                            res["room_code_masked"] = "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022";
+                            res["pool_mode"] = poolMode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "save_room_setup")
+                        {
+                            if (body.ContainsKey("pool_mode") && body["pool_mode"] != null)
+                            {
+                                string pm = Convert.ToString(body["pool_mode"]).Trim().ToLowerInvariant();
+                                if (pm != "public" && pm != "room")
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"pool_mode must be 'public' or 'room'.\",\"code\":\"invalid_pool_mode\"}}"
+                                    };
+                                }
+                                poolMode = pm;
+                            }
+                            if (body.ContainsKey("room_code") && body["room_code"] != null)
+                            {
+                                roomCode = Convert.ToString(body["room_code"]).Trim();
+                            }
+                            if (body.ContainsKey("onboarding_completed"))
+                            {
+                                bool parsedOb;
+                                if (!TryParseActionBool(body, "onboarding_completed", out parsedOb))
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"onboarding_completed must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                onboardingCompleted = parsedOb;
+                            }
+                            if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = (poolMode == "room" ? 1 : 0);
+                            if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = (poolMode == "room" ? 1 : 0);
+                            if (txtRoomCode != null) txtRoomCode.Text = roomCode;
+                            if (txtOnboardRoomCode != null) txtOnboardRoomCode.Text = roomCode;
+                            UpdateRouteLabel();
+                            SaveConfig();
+                            InterruptActiveTunnelSession();
+                            if (mode != "paused")
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["pool_mode"] = poolMode;
+                            res["room_configured"] = !String.IsNullOrWhiteSpace(roomCode);
+                            res["onboarding_completed"] = onboardingCompleted;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "complete_onboarding")
+                        {
+                            string obMode = GetDictString(body, "onboarding_mode", onboardingMode).Trim().ToLowerInvariant();
+                            if (obMode != "autopilot_earn" && obMode != "private_room" && obMode != "local_proxy")
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"Invalid onboarding_mode.\",\"code\":\"invalid_onboarding_mode\"}}"
+                                };
+                            }
+                            onboardingMode = obMode;
+                            onboardingCompleted = true;
+                            onboardShowMulti = false;
+                            if (body.ContainsKey("pool_mode") && body["pool_mode"] != null)
+                            {
+                                string pm = Convert.ToString(body["pool_mode"]).Trim().ToLowerInvariant();
+                                if (pm == "public" || pm == "room") poolMode = pm;
+                            }
+                            else if (obMode == "private_room")
+                            {
+                                poolMode = "room";
+                            }
+                            else if (obMode == "autopilot_earn")
+                            {
+                                poolMode = "public";
+                            }
+                            if (body.ContainsKey("room_code") && body["room_code"] != null)
+                            {
+                                roomCode = Convert.ToString(body["room_code"]).Trim();
+                            }
+                            if (obMode == "private_room" && String.IsNullOrWhiteSpace(roomCode))
+                            {
+                                roomCode = GenerateAnonymousRoomCode();
+                            }
+                            if (obMode == "local_proxy" || obMode == "private_room")
+                            {
+                                localProxyEnabled = true;
+                                if (localProxyPort <= 0) localProxyPort = 11442;
+                            }
+                            if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = (poolMode == "room" ? 1 : 0);
+                            if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = (poolMode == "room" ? 1 : 0);
+                            if (txtRoomCode != null) txtRoomCode.Text = roomCode;
+                            if (txtOnboardRoomCode != null) txtOnboardRoomCode.Text = roomCode;
+                            if (chkLocalProxyEnabled != null) chkLocalProxyEnabled.Checked = localProxyEnabled;
+                            if (txtLocalProxyPort != null) txtLocalProxyPort.Text = localProxyPort.ToString();
+                            UpdateRouteLabel();
+                            SaveConfig();
+                            SyncLocalProxyState();
+
+                            bool startSharing = false;
+                            if (body.ContainsKey("start_sharing"))
+                            {
+                                bool parsedStart;
+                                if (!TryParseActionBool(body, "start_sharing", out parsedStart))
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"start_sharing must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                startSharing = parsedStart;
+                            }
+                            if (startSharing)
+                            {
+                                if (String.IsNullOrEmpty(preferredPowerMode) || preferredPowerMode == "paused")
+                                {
+                                    preferredPowerMode = "smart_idle";
+                                }
+                                mode = preferredPowerMode;
+                                MatchPowerSetting();
+                                SaveConfig();
+                                InterruptActiveTunnelSession();
+                                SyncPipelineStageWithMode();
+                            }
+                            else if (mode != "paused")
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            SyncPrimaryToggleVisuals();
+                            res["onboarding_completed"] = onboardingCompleted;
+                            res["onboarding_mode"] = onboardingMode;
+                            res["pool_mode"] = poolMode;
+                            res["sharing_mode"] = mode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_models")
+                        {
+                            bool needsRestart = false;
+                            if (body.ContainsKey("pipeline_slice_model") && body["pipeline_slice_model"] != null)
+                            {
+                                string nextPipe = Convert.ToString(body["pipeline_slice_model"]).Trim();
+                                if (!String.IsNullOrEmpty(nextPipe) && !String.Equals(nextPipe, pipelineSliceModel, StringComparison.Ordinal))
+                                {
+                                    pipelineSliceModel = nextPipe;
+                                    needsRestart = true;
+                                }
+                                if (cmbPipelineModel != null) cmbPipelineModel.SelectedIndex = PipelineModelIdToIndex(pipelineSliceModel);
+                            }
+                            if (body.ContainsKey("dedicated_model_id") && body["dedicated_model_id"] != null)
+                            {
+                                string nextDed = Convert.ToString(body["dedicated_model_id"]).Trim();
+                                if (!String.IsNullOrEmpty(nextDed)) dedicatedModelId = nextDed;
+                                if (cmbDedicatedModel != null) cmbDedicatedModel.SelectedIndex = DedicatedModelIdToIndex(dedicatedModelId);
+                            }
+                            if (body.ContainsKey("custom_hf_repo") && body["custom_hf_repo"] != null)
+                            {
+                                customHfRepo = Convert.ToString(body["custom_hf_repo"]).Trim();
+                                if (txtCustomHfRepo != null) txtCustomHfRepo.Text = customHfRepo;
+                            }
+                            if (body.ContainsKey("hf_token") && body["hf_token"] != null)
+                            {
+                                string nextTok = Convert.ToString(body["hf_token"]).Trim();
+                                if (!String.Equals(nextTok, hfToken, StringComparison.Ordinal))
+                                {
+                                    hfToken = nextTok;
+                                    needsRestart = true;
+                                }
+                                if (txtHfToken != null) txtHfToken.Text = hfToken;
+                            }
+                            SaveConfig();
+                            if (needsRestart)
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            res["pipeline_slice_model"] = pipelineSliceModel;
+                            res["dedicated_model_id"] = dedicatedModelId;
+                            res["custom_hf_repo"] = customHfRepo;
+                            res["hf_token_set"] = !String.IsNullOrWhiteSpace(hfToken);
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_proxy_config")
+                        {
+                            if (body.ContainsKey("enabled"))
+                            {
+                                bool parsedEnabled;
+                                if (!TryParseActionBool(body, "enabled", out parsedEnabled))
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"enabled must be a boolean.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                localProxyEnabled = parsedEnabled;
+                                if (chkLocalProxyEnabled != null) chkLocalProxyEnabled.Checked = localProxyEnabled;
+                            }
+                            if (body.ContainsKey("port") && body["port"] != null)
+                            {
+                                int pVal = 0;
+                                try { pVal = Convert.ToInt32(body["port"]); } catch { pVal = 0; }
+                                if (pVal < 1024 || pVal > 65535)
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"Proxy port must be between 1024 and 65535.\",\"code\":\"invalid_port\"}}"
+                                    };
+                                }
+                                localProxyPort = pVal;
+                                if (txtLocalProxyPort != null) txtLocalProxyPort.Text = pVal.ToString(CultureInfo.InvariantCulture);
+                            }
+                            if (body.ContainsKey("api_key") && body["api_key"] != null)
+                            {
+                                localProxyApiKey = Convert.ToString(body["api_key"]).Trim();
+                                if (txtProxyApiKey != null) txtProxyApiKey.Text = localProxyApiKey;
+                            }
+                            if (body.ContainsKey("pool_mode") && body["pool_mode"] != null)
+                            {
+                                string pm = Convert.ToString(body["pool_mode"]).Trim().ToLowerInvariant();
+                                if (pm != "public" && pm != "room")
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"pool_mode must be 'public' or 'room'.\",\"code\":\"invalid_pool_mode\"}}"
+                                    };
+                                }
+                                poolMode = pm;
+                                if (cmbPoolMode != null) cmbPoolMode.SelectedIndex = (pm == "room" ? 1 : 0);
+                                if (cmbProxyPoolMode != null) cmbProxyPoolMode.SelectedIndex = (pm == "room" ? 1 : 0);
+                            }
+                            UpdateRouteLabel();
+                            SaveConfig();
+                            SyncLocalProxyState();
+                            SyncProxyUiVisuals();
+                            res["proxy_enabled"] = localProxyEnabled;
+                            res["proxy_port"] = localProxyPort;
+                            res["pool_mode"] = poolMode;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "set_settings")
+                        {
+                            bool cacheChanged = false;
+                            if (body.ContainsKey("account_key") && body["account_key"] != null)
+                            {
+                                string ak = Convert.ToString(body["account_key"]).Trim();
+                                accountWallet = String.IsNullOrEmpty(ak) ? "default-household" : ak;
+                                if (txtAccountKey != null) txtAccountKey.Text = (accountWallet == "default-household" ? "" : accountWallet);
+                            }
+                            if (body.ContainsKey("coordinator_url") && body["coordinator_url"] != null)
+                            {
+                                coordinatorUrl = NormalizeHubUrl(Convert.ToString(body["coordinator_url"]));
+                                if (txtCoordUrl != null) txtCoordUrl.Text = coordinatorUrl;
+                            }
+                            if (body.ContainsKey("tor_socks5") && body["tor_socks5"] != null)
+                            {
+                                torSocks5Endpoint = Convert.ToString(body["tor_socks5"]).Trim();
+                            }
+                            if (body.ContainsKey("cache_dir") && body["cache_dir"] != null)
+                            {
+                                string nextCache = Convert.ToString(body["cache_dir"]).Trim();
+                                if (!String.Equals(nextCache, pipelineCacheDir, StringComparison.OrdinalIgnoreCase)) cacheChanged = true;
+                                pipelineCacheDir = nextCache;
+                                if (txtPipelineCacheDir != null) txtPipelineCacheDir.Text = nextCache;
+                            }
+                            if (body.ContainsKey("cache_max_gb") && body["cache_max_gb"] != null)
+                            {
+                                double parsedMax;
+                                try { parsedMax = Convert.ToDouble(body["cache_max_gb"], CultureInfo.InvariantCulture); }
+                                catch
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"cache_max_gb must be a number.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                double nextMax = Math.Max(0.0, parsedMax);
+                                if (Math.Abs(nextMax - pipelineMaxCacheGb) > 0.001) cacheChanged = true;
+                                pipelineMaxCacheGb = nextMax;
+                                if (cmbMaxCacheGb != null)
+                                {
+                                    if (nextMax <= 0.0) cmbMaxCacheGb.SelectedIndex = 0;
+                                    else cmbMaxCacheGb.Text = nextMax.ToString("0.##", CultureInfo.InvariantCulture);
+                                }
+                            }
+                            if (body.ContainsKey("min_free_os_gb") && body["min_free_os_gb"] != null)
+                            {
+                                double parsedMinFree;
+                                try { parsedMinFree = Convert.ToDouble(body["min_free_os_gb"], CultureInfo.InvariantCulture); }
+                                catch
+                                {
+                                    return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                        StatusCode = 400,
+                                        Reason = "Bad Request",
+                                        JsonBody = "{\"error\":{\"message\":\"min_free_os_gb must be a number.\",\"code\":\"invalid_input\"}}"
+                                    };
+                                }
+                                double nextMinFree = Math.Max(0.0, parsedMinFree);
+                                if (Math.Abs(nextMinFree - pipelineMinFreeOsGb) > 0.001) cacheChanged = true;
+                                pipelineMinFreeOsGb = nextMinFree;
+                                if (numMinFreeOsGb != null)
+                                {
+                                    numMinFreeOsGb.Value = (decimal)Math.Max(0.0, Math.Min(2000.0, nextMinFree));
+                                }
+                            }
+                            SaveConfig();
+                            RefreshCacheSizeReadout();
+                            SyncPrimaryToggleVisuals();
+                            InterruptActiveTunnelSession();
+                            if (cacheChanged)
+                            {
+                                StopPipelineStageProcess();
+                                SyncPipelineStageWithMode();
+                            }
+                            res["account_masked"] = MaskAccountKey(accountWallet);
+                            res["coordinator_url"] = coordinatorUrl;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "clear_cache")
+                        {
+                            ClearUnusedModelCacheAsync();
+                            res["started"] = true;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "check_updates")
+                        {
+                            CheckForUpdatesAsync(true);
+                            res["started"] = true;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        if (action == "install_update")
+                        {
+                            if (!updateAvailable || String.IsNullOrEmpty(latestRemoteSha256))
+                            {
+                                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                                    StatusCode = 400,
+                                    Reason = "Bad Request",
+                                    JsonBody = "{\"error\":{\"message\":\"No verified update is currently available.\",\"code\":\"no_update_available\"}}"
+                                };
+                            }
+                            DownloadAndApplyUpdateAsync();
+                            res["started"] = true;
+                            return new LocalOpenAiProxyServer.TrayControlHttpResult { StatusCode = 200, Reason = "OK", JsonBody = ser.Serialize(res) };
+                        }
+
+                        return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                            StatusCode = 400,
+                            Reason = "Bad Request",
+                            JsonBody = "{\"error\":{\"message\":\"Unknown action: " + action + "\",\"code\":\"unknown_action\"}}"
+                        };
+                    });
+                }
+
+                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                    StatusCode = 404,
+                    Reason = "Not Found",
+                    JsonBody = "{\"error\":{\"message\":\"Unsupported tray control endpoint.\",\"code\":\"not_found\"}}"
+                };
+            }
+            catch (Exception ex)
+            {
+                Dictionary<string, object> errInner = new Dictionary<string, object>();
+                errInner["message"] = ex.Message;
+                errInner["code"] = "tray_action_error";
+                Dictionary<string, object> errRoot = new Dictionary<string, object>();
+                errRoot["error"] = errInner;
+                return new LocalOpenAiProxyServer.TrayControlHttpResult {
+                    StatusCode = 500,
+                    Reason = "Internal Server Error",
+                    JsonBody = ser.Serialize(errRoot)
+                };
+            }
         }
 
         private void SyncCopilotUiVisuals()
@@ -7772,7 +9254,8 @@ namespace ErgoGridTray
         {
             lock (localProxyLock)
             {
-                if (!localProxyEnabled)
+                bool keepControlListener = isHeadless || !String.IsNullOrEmpty(trayUiToken);
+                if (!localProxyEnabled && !keepControlListener)
                 {
                     if (localProxyServer != null)
                     {
@@ -7786,6 +9269,8 @@ namespace ErgoGridTray
 
                 if (localProxyServer != null && localProxyServer.Port == localProxyPort && localProxyServer.IsRunning)
                 {
+                    localProxyStatusText = localProxyEnabled ? "Running" : "Stopped";
+                    localProxyErrorText = "";
                     return;
                 }
 
@@ -7818,6 +9303,25 @@ namespace ErgoGridTray
                             (tokDelta) => { if (tokDelta > 0) Interlocked.Add(ref proxyTokensServedTotal, tokDelta); },
                             () => hfToken
                         );
+                        trial.AttachTrayControl(
+                            () => trayUiToken,
+                            () => localProxyEnabled,
+                            (m, p, q, b) => HandleTrayControlRequest(m, p, q, b),
+                            () => {
+                                try
+                                {
+                                    if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                                    {
+                                        this.BeginInvoke((Action)(() => ExitApplication()));
+                                    }
+                                    else
+                                    {
+                                        ExitApplication();
+                                    }
+                                }
+                                catch { }
+                            }
+                        );
                         try
                         {
                             trial.Start();
@@ -7836,7 +9340,7 @@ namespace ErgoGridTray
                     {
                         localProxyServer = boundSrv;
                         localProxyPort = boundPort;
-                        localProxyStatusText = "Running";
+                        localProxyStatusText = localProxyEnabled ? "Running" : "Stopped";
                         localProxyErrorText = "";
                         if (boundPort != requestedPort)
                         {
@@ -12856,6 +14360,8 @@ namespace ErgoGridTray
             using (Mutex mutex = new Mutex(true, "OnionMintSmartIdleTrayMutex", out createdNew))
             {
                 bool startMinimized = false;
+                bool startHeadless = false;
+                int parentPidArg = 0;
                 if (args != null)
                 {
                     for (int ai = 0; ai < args.Length; ai++)
@@ -12864,13 +14370,32 @@ namespace ErgoGridTray
                             String.Equals(args[ai], "--silent", StringComparison.OrdinalIgnoreCase))
                         {
                             startMinimized = true;
-                            break;
+                        }
+                        else if (String.Equals(args[ai], "--headless", StringComparison.OrdinalIgnoreCase))
+                        {
+                            startHeadless = true;
+                        }
+                        else if (String.Equals(args[ai], "--parent-pid", StringComparison.OrdinalIgnoreCase) && ai + 1 < args.Length)
+                        {
+                            int parsedPid;
+                            if (Int32.TryParse(args[++ai].Trim(), out parsedPid) && parsedPid > 0)
+                            {
+                                parentPidArg = parsedPid;
+                            }
+                        }
+                        else if (args[ai].StartsWith("--parent-pid=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int parsedPid;
+                            if (Int32.TryParse(args[ai].Substring("--parent-pid=".Length).Trim(), out parsedPid) && parsedPid > 0)
+                            {
+                                parentPidArg = parsedPid;
+                            }
                         }
                     }
                 }
                 if (!createdNew)
                 {
-                    if (!startMinimized)
+                    if (!startMinimized && !startHeadless)
                     {
                         MessageBox.Show("OnionMint Tray App is already running! Check the 'O' icon in your Windows System Tray near the clock.", "OnionMint Running", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
@@ -12878,8 +14403,8 @@ namespace ErgoGridTray
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                TrayControlForm mainForm = new TrayControlForm(args);
-                if (startMinimized)
+                TrayControlForm mainForm = new TrayControlForm(args, false, startHeadless, parentPidArg);
+                if (startMinimized && !startHeadless)
                 {
                     mainForm.WindowState = FormWindowState.Minimized;
                     mainForm.ShowInTaskbar = false;
@@ -12998,7 +14523,137 @@ namespace ErgoGridTray
             private readonly Action<string, string, string> logger;
             private readonly Action<int> onTokensServed;
             private readonly Func<string> getHfToken;
+            private Func<string> getTrayUiToken = null;
+            private Func<bool> getProxyEnabled = null;
+            private Func<string, string, string, byte[], TrayControlHttpResult> handleTrayControl = null;
+            private Action onTrayShutdownRequested = null;
+            private readonly object recentReqLock = new object();
+            private readonly List<TrayRecentRequestEntry> recentRequests = new List<TrayRecentRequestEntry>(24);
             private readonly ConcurrentDictionary<string, DirectLanPeer> lanPeers = new ConcurrentDictionary<string, DirectLanPeer>();
+
+            public sealed class TrayControlHttpResult
+            {
+                public int StatusCode = 200;
+                public string Reason = "OK";
+                public string JsonBody = "{}";
+                public bool ShutdownAfterFlush = false;
+            }
+
+            public sealed class TrayRecentRequestEntry
+            {
+                public string Time = "";
+                public string Model = "";
+                public string Mode = "public";
+                public double TokPerSec = 0.0;
+                public long DurationMs = 0L;
+                public string Status = "done";
+            }
+
+            public void AttachTrayControl(
+                Func<string> getTrayUiToken,
+                Func<bool> getProxyEnabled,
+                Func<string, string, string, byte[], TrayControlHttpResult> handleTrayControl,
+                Action onTrayShutdownRequested)
+            {
+                this.getTrayUiToken = getTrayUiToken;
+                this.getProxyEnabled = getProxyEnabled;
+                this.handleTrayControl = handleTrayControl;
+                this.onTrayShutdownRequested = onTrayShutdownRequested;
+            }
+
+            public string GetCurrentRouteGeneration()
+            {
+                string baseCoord = NormalizeHubUrl(getCoordinatorUrl != null ? getCoordinatorUrl() : "");
+                string curPoolMode = (getPoolMode != null ? (getPoolMode() ?? "public") : "public").Trim();
+                string curRoomCode = (getRoomCode != null ? (getRoomCode() ?? "") : "").Trim();
+                string routeWallet = (getWallet != null ? (getWallet() ?? "") : "").Trim();
+                return SnapshotRoute(curPoolMode, curRoomCode, baseCoord, routeWallet);
+            }
+
+            public List<Dictionary<string, object>> GetActiveLanPeersSnapshot()
+            {
+                List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+                string w = (getWallet != null ? (getWallet() ?? "") : "").Trim();
+                string pm = (getPoolMode != null ? (getPoolMode() ?? "public") : "public").Trim();
+                string r = (String.Equals(pm, "room", StringComparison.OrdinalIgnoreCase) && getRoomCode != null)
+                    ? (getRoomCode() ?? "").Trim()
+                    : "";
+                string wTok = (!String.IsNullOrEmpty(w) && w != "default-household") ? ComputeLanAuthToken(w) : "";
+                string rTok = !String.IsNullOrEmpty(r) ? ComputeLanAuthToken(r) : "";
+                string wHash = wTok.Length >= 24 ? wTok.Substring(0, 24) : "";
+                string rHash = rTok.Length >= 24 ? rTok.Substring(0, 24) : "";
+                bool inRoomOnly = !String.IsNullOrEmpty(r);
+                DateTime now = DateTime.UtcNow;
+
+                foreach (KeyValuePair<string, DirectLanPeer> kv in lanPeers)
+                {
+                    DirectLanPeer p = kv.Value;
+                    if (p == null || (now - p.LastSeenUtc).TotalSeconds > 12.0) continue;
+                    bool authorized = false;
+                    if (inRoomOnly)
+                    {
+                        authorized = (!String.IsNullOrEmpty(rHash) && String.Equals(p.RoomHash, rHash, StringComparison.OrdinalIgnoreCase));
+                    }
+                    else
+                    {
+                        authorized = (!String.IsNullOrEmpty(wHash) && String.Equals(p.AccountHash, wHash, StringComparison.OrdinalIgnoreCase))
+                            || (!String.IsNullOrEmpty(rHash) && String.Equals(p.RoomHash, rHash, StringComparison.OrdinalIgnoreCase))
+                            || p.PublicLan;
+                    }
+                    if (!authorized) continue;
+                    Dictionary<string, object> pd = new Dictionary<string, object>();
+                    pd["endpoint"] = p.Ip + ":" + p.Port;
+                    pd["node_name"] = p.NodeName ?? "";
+                    pd["model_id"] = PickBestModelFromPeer(p);
+                    pd["loaded_models"] = p.LoadedModels != null ? p.LoadedModels.ToArray() : new string[0];
+                    pd["layers"] = p.Layers ?? "";
+                    pd["free_vram_mb"] = p.FreeVramMb;
+                    pd["ready"] = p.Ready;
+                    list.Add(pd);
+                }
+                return list;
+            }
+
+            public void RecordRecentRequest(string model, string mode, double tokPerSec, long durationMs, string status)
+            {
+                TrayRecentRequestEntry entry = new TrayRecentRequestEntry {
+                    Time = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                    Model = model ?? "",
+                    Mode = String.IsNullOrEmpty(mode) ? "public" : mode,
+                    TokPerSec = Math.Round(Math.Max(0.0, tokPerSec), 1),
+                    DurationMs = Math.Max(0L, durationMs),
+                    Status = String.IsNullOrEmpty(status) ? "done" : status
+                };
+                lock (recentReqLock)
+                {
+                    recentRequests.Add(entry);
+                    while (recentRequests.Count > 20)
+                    {
+                        recentRequests.RemoveAt(0);
+                    }
+                }
+            }
+
+            public List<Dictionary<string, object>> GetRecentRequestsSnapshot()
+            {
+                List<Dictionary<string, object>> res = new List<Dictionary<string, object>>();
+                lock (recentReqLock)
+                {
+                    for (int i = recentRequests.Count - 1; i >= 0; i--)
+                    {
+                        TrayRecentRequestEntry e = recentRequests[i];
+                        Dictionary<string, object> d = new Dictionary<string, object>();
+                        d["time"] = e.Time;
+                        d["model"] = e.Model;
+                        d["mode"] = e.Mode;
+                        d["tok_per_sec"] = e.TokPerSec;
+                        d["duration_ms"] = e.DurationMs;
+                        d["status"] = e.Status;
+                        res.Add(d);
+                    }
+                }
+                return res;
+            }
             // Route generation is a non-secret opaque identifier. It changes when the
             // backing account, room, pool, coordinator or local proxy process changes.
             private readonly object islandRouteGate = new object();
@@ -13543,6 +15198,62 @@ namespace ErgoGridTray
                 ns.Flush();
             }
 
+            private static void WriteTrayJsonResponse(NetworkStream ns, int statusCode, string reason, string jsonBody)
+            {
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody ?? "{}");
+                StringBuilder sb = new StringBuilder();
+                sb.Append("HTTP/1.1 ").Append(statusCode).Append(' ').Append(String.IsNullOrEmpty(reason) ? "OK" : reason).Append("\r\n");
+                sb.Append("Content-Type: application/json; charset=utf-8\r\n");
+                sb.Append("Cache-Control: no-store\r\n");
+                sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+                sb.Append("Connection: close\r\n\r\n");
+                byte[] hb = Encoding.ASCII.GetBytes(sb.ToString());
+                ns.Write(hb, 0, hb.Length);
+                if (bodyBytes.Length > 0)
+                {
+                    ns.Write(bodyBytes, 0, bodyBytes.Length);
+                }
+                ns.Flush();
+            }
+
+            private static bool IsValidLoopbackHostHeader(string hostHdr)
+            {
+                if (String.IsNullOrWhiteSpace(hostHdr)) return false;
+                string h = hostHdr.Trim();
+                if (String.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                int colon = h.IndexOf(':');
+                if (colon <= 0 || colon >= h.Length - 1) return false;
+                string hostPart = h.Substring(0, colon);
+                string portPart = h.Substring(colon + 1);
+                if (!String.Equals(hostPart, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(hostPart, "localhost", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                int pNum;
+                return Int32.TryParse(portPart, out pNum) && pNum >= 1 && pNum <= 65535;
+            }
+
+            private static bool ConstantTimeEquals(string a, string b)
+            {
+                if (a == null || b == null) return false;
+                byte[] ba = Encoding.UTF8.GetBytes(a);
+                byte[] bb = Encoding.UTF8.GetBytes(b);
+                int diff = ba.Length ^ bb.Length;
+                int maxLen = Math.Max(ba.Length, bb.Length);
+                for (int i = 0; i < maxLen; i++)
+                {
+                    byte ca = i < ba.Length ? ba[i] : (byte)0;
+                    byte cb = i < bb.Length ? bb[i] : (byte)0;
+                    diff |= (ca ^ cb);
+                }
+                return diff == 0;
+            }
+
             private static void WriteOpenAiErrorResponse(NetworkStream ns, int statusCode, string message, string code)
             {
                 JavaScriptSerializer ser = new JavaScriptSerializer();
@@ -13643,6 +15354,152 @@ namespace ErgoGridTray
                         }
                     }
 
+                    bool isTrayControlPath = pathOnly.StartsWith("/_tray/", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(pathOnly, "/_tray", StringComparison.OrdinalIgnoreCase);
+
+                    if (isTrayControlPath)
+                    {
+                        IPEndPoint remoteEp = null;
+                        try { remoteEp = client.Client.RemoteEndPoint as IPEndPoint; } catch { }
+                        if (remoteEp == null || remoteEp.Address == null || !IPAddress.IsLoopback(remoteEp.Address))
+                        {
+                            WriteTrayJsonResponse(ns, 403, "Forbidden", "{\"error\":{\"message\":\"Loopback access only.\",\"code\":\"forbidden_non_loopback\"}}");
+                            return;
+                        }
+                        string hostHdr;
+                        if (headers.TryGetValue("Host", out hostHdr) && !IsValidLoopbackHostHeader(hostHdr))
+                        {
+                            WriteTrayJsonResponse(ns, 403, "Forbidden", "{\"error\":{\"message\":\"Invalid Host header for tray control.\",\"code\":\"forbidden_host\"}}");
+                            return;
+                        }
+                        if (headers.ContainsKey("Origin"))
+                        {
+                            WriteTrayJsonResponse(ns, 403, "Forbidden", "{\"error\":{\"message\":\"Cross-origin requests to tray control are forbidden.\",\"code\":\"forbidden_origin\"}}");
+                            return;
+                        }
+                        if (method == "OPTIONS")
+                        {
+                            WriteTrayJsonResponse(ns, 403, "Forbidden", "{\"error\":{\"message\":\"OPTIONS is forbidden on tray control endpoints.\",\"code\":\"forbidden_method\"}}");
+                            return;
+                        }
+                        string expectedTok = getTrayUiToken != null ? (getTrayUiToken() ?? "") : "";
+                        string providedTok = "";
+                        headers.TryGetValue("X-OnionMint-Tray-Token", out providedTok);
+                        if (String.IsNullOrEmpty(expectedTok) || !ConstantTimeEquals(expectedTok, (providedTok ?? "").Trim()))
+                        {
+                            WriteTrayJsonResponse(ns, 401, "Unauthorized", "{\"error\":{\"message\":\"Unauthorized tray control request.\",\"code\":\"unauthorized\"}}");
+                            return;
+                        }
+                        if (handleTrayControl == null)
+                        {
+                            WriteTrayJsonResponse(ns, 503, "Service Unavailable", "{\"error\":{\"message\":\"Tray control handler is not attached.\",\"code\":\"tray_control_unavailable\"}}");
+                            return;
+                        }
+
+                        if (headers.ContainsKey("Expect") && headers["Expect"].IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            byte[] contTray = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                            ns.Write(contTray, 0, contTray.Length);
+                            ns.Flush();
+                        }
+
+                        const long TRAY_MAX_BODY_BYTES = 1024L * 1024L;
+                        BufferedPrefixStream trayBodyReader = new BufferedPrefixStream(reqBuf, hdrEnd + 4, ns);
+                        byte[] trayBodyBytes = new byte[0];
+                        string trayTeVal = headers.ContainsKey("Transfer-Encoding") ? headers["Transfer-Encoding"] : "";
+                        if (!String.IsNullOrEmpty(trayTeVal) && trayTeVal.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            try
+                            {
+                                using (MemoryStream chunkMs = new MemoryStream())
+                                {
+                                    while (true)
+                                    {
+                                        string szLine = trayBodyReader.ReadLineAscii();
+                                        int semi = szLine.IndexOf(';');
+                                        if (semi >= 0) szLine = szLine.Substring(0, semi);
+                                        szLine = szLine.Trim();
+                                        if (szLine.Length == 0) continue;
+                                        int chunkLen;
+                                        if (!Int32.TryParse(szLine, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out chunkLen) || chunkLen < 0)
+                                        {
+                                            WriteTrayJsonResponse(ns, 400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked tray control request body.\",\"code\":\"invalid_request_body\"}}");
+                                            return;
+                                        }
+                                        if (chunkLen == 0)
+                                        {
+                                            while (true)
+                                            {
+                                                string tr = trayBodyReader.ReadLineAscii();
+                                                if (tr.Length == 0) break;
+                                            }
+                                            break;
+                                        }
+                                        if (chunkMs.Length + chunkLen > TRAY_MAX_BODY_BYTES)
+                                        {
+                                            WriteTrayJsonResponse(ns, 413, "Payload Too Large", "{\"error\":{\"message\":\"Tray control request body exceeds 1 MB limit.\",\"code\":\"payload_too_large\"}}");
+                                            return;
+                                        }
+                                        byte[] cbuf = trayBodyReader.ReadExact(chunkLen);
+                                        chunkMs.Write(cbuf, 0, cbuf.Length);
+                                        trayBodyReader.ReadLineAscii();
+                                    }
+                                    trayBodyBytes = chunkMs.ToArray();
+                                }
+                            }
+                            catch (EndOfStreamException)
+                            {
+                                WriteTrayJsonResponse(ns, 400, "Bad Request", "{\"error\":{\"message\":\"Incomplete chunked tray control request body.\",\"code\":\"invalid_request_body\"}}");
+                                return;
+                            }
+                            catch (InvalidDataException)
+                            {
+                                WriteTrayJsonResponse(ns, 400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked tray control request body.\",\"code\":\"invalid_request_body\"}}");
+                                return;
+                            }
+                        }
+                        else if (headers.ContainsKey("Content-Length"))
+                        {
+                            long cl = 0;
+                            if (!Int64.TryParse(headers["Content-Length"].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out cl) || cl < 0)
+                            {
+                                WriteTrayJsonResponse(ns, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid Content-Length header.\",\"code\":\"invalid_request_body\"}}");
+                                return;
+                            }
+                            if (cl > TRAY_MAX_BODY_BYTES)
+                            {
+                                WriteTrayJsonResponse(ns, 413, "Payload Too Large", "{\"error\":{\"message\":\"Tray control request body exceeds 1 MB limit.\",\"code\":\"payload_too_large\"}}");
+                                return;
+                            }
+                            if (cl > 0)
+                            {
+                                try
+                                {
+                                    trayBodyBytes = trayBodyReader.ReadExact((int)cl);
+                                }
+                                catch (EndOfStreamException)
+                                {
+                                    WriteTrayJsonResponse(ns, 400, "Bad Request", "{\"error\":{\"message\":\"Incomplete tray control request body.\",\"code\":\"invalid_request_body\"}}");
+                                    return;
+                                }
+                            }
+                        }
+
+                        string queryStr = (qIdx >= 0 && qIdx + 1 < rawTarget.Length) ? rawTarget.Substring(qIdx + 1) : "";
+                        TrayControlHttpResult trayRes = handleTrayControl(method, pathOnly, queryStr, trayBodyBytes);
+                        if (trayRes == null)
+                        {
+                            WriteTrayJsonResponse(ns, 500, "Internal Server Error", "{\"error\":{\"message\":\"Empty tray control response.\",\"code\":\"internal_error\"}}");
+                            return;
+                        }
+                        WriteTrayJsonResponse(ns, trayRes.StatusCode, trayRes.Reason, trayRes.JsonBody);
+                        if (trayRes.ShutdownAfterFlush && onTrayShutdownRequested != null)
+                        {
+                            onTrayShutdownRequested();
+                        }
+                        return;
+                    }
+
                     if (headers.ContainsKey("Expect") && headers["Expect"].IndexOf("100-continue", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         byte[] cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
@@ -13722,12 +15579,15 @@ namespace ErgoGridTray
                         return;
                     }
 
+                    bool proxyEnabledNow = (getProxyEnabled == null) || getProxyEnabled();
+
                     if (method == "GET" && (pathOnly == "/" || pathOnly == "/health"))
                     {
                         JavaScriptSerializer hSer = new JavaScriptSerializer();
                         Dictionary<string, object> hObj = new Dictionary<string, object>();
                         hObj["status"] = "ok";
                         hObj["proxy"] = "onionmint-tray";
+                        hObj["proxy_enabled"] = proxyEnabledNow;
                         hObj["upstream"] = baseCoord;
                         hObj["port"] = port;
                         hObj["pool_mode"] = curPoolMode;
@@ -13738,6 +15598,14 @@ namespace ErgoGridTray
                         string lanEpNow = GetActiveDirectLanSummary();
                         if (!String.IsNullOrEmpty(lanEpNow)) hObj["direct_lan_peer"] = lanEpNow;
                         WriteJsonResponse(ns, 200, "OK", hSer.Serialize(hObj));
+                        return;
+                    }
+
+                    if (!proxyEnabledNow && (pathOnly.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(pathOnly, "/v1", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(pathOnly, "/api/models/inspect-hf", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        WriteOpenAiErrorResponse(ns, 503, "Local proxy is disabled in Studio.", "proxy_disabled");
                         return;
                     }
 
@@ -14360,6 +16228,10 @@ namespace ErgoGridTray
                             ? String.Format("{0}/api/rooms/{1}/v1/chat/completions", effBase.TrimEnd('/'), Uri.EscapeDataString(targetRoom))
                             : (effBase.TrimEnd('/') + "/v1/chat/completions");
 
+                        Stopwatch reqSw = Stopwatch.StartNew();
+                        string defaultRouteMode = !String.IsNullOrEmpty(targetRoom) ? "room" : "public";
+                        string recordedModel = reqModel;
+
                         // Zero-config Direct LAN GPU bypass (same account or Private Friend Room on Wi-Fi/Ethernet)
                         bool isLoopbackCoord = baseCoord.IndexOf("://127.0.0.1", StringComparison.OrdinalIgnoreCase) >= 0
                             || baseCoord.IndexOf("://localhost", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -14380,6 +16252,7 @@ namespace ErgoGridTray
                                         if (!String.IsNullOrEmpty(autoLanModel))
                                         {
                                             lanReqObj["model"] = autoLanModel;
+                                            recordedModel = autoLanModel;
                                         }
                                     }
                                     byte[] lanReqBytes = Encoding.UTF8.GetBytes(ser.Serialize(lanReqObj));
@@ -14420,10 +16293,12 @@ namespace ErgoGridTray
                                         string ctypeLan = (lanResp.ContentType ?? "").ToLowerInvariant();
                                         if ((int)lanResp.StatusCode < 200 || (int)lanResp.StatusCode >= 300)
                                         {
+                                            RecordRecentRequest(recordedModel, "lan", 0.0, reqSw.ElapsedMilliseconds, "error");
                                             WriteOpenAiErrorResponse(ns, 502, "Unexpected worker response.", "invalid_peer_response");
                                             return;
                                         }
                                         responseStarted = true;
+                                        int lanToks = 0;
                                         if (ctypeLan.Contains("text/event-stream") || (wantStream && !ctypeLan.Contains("application/json")))
                                         {
                                             WriteRawHeaders(
@@ -14436,11 +16311,35 @@ namespace ErgoGridTray
                                             );
                                             ns.Flush();
                                             byte[] lbuf = new byte[4096];
+                                            StringBuilder lanSseBuf = new StringBuilder();
                                             int ln;
                                             while ((ln = respStream.Read(lbuf, 0, lbuf.Length)) > 0)
                                             {
                                                 ns.Write(lbuf, 0, ln);
                                                 ns.Flush();
+                                                try
+                                                {
+                                                    lanSseBuf.Append(Encoding.UTF8.GetString(lbuf, 0, ln));
+                                                    string bufTxt = lanSseBuf.ToString();
+                                                    int nlIdx;
+                                                    int consumed = 0;
+                                                    while ((nlIdx = bufTxt.IndexOf('\n', consumed)) >= 0)
+                                                    {
+                                                        string sLn = bufTxt.Substring(consumed, nlIdx - consumed).Trim();
+                                                        consumed = nlIdx + 1;
+                                                        if (sLn.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                                                        {
+                                                            string ds = sLn.Substring(5).Trim();
+                                                            if (ds.Length > 0 && ds != "[DONE]" && ds.IndexOf("\"choices\"", StringComparison.Ordinal) >= 0 && ds.IndexOf("\"delta\"", StringComparison.Ordinal) >= 0)
+                                                            {
+                                                                lanToks++;
+                                                                if (onTokensServed != null) onTokensServed(1);
+                                                            }
+                                                        }
+                                                    }
+                                                    if (consumed > 0) lanSseBuf.Remove(0, consumed);
+                                                }
+                                                catch { }
                                             }
                                         }
                                         else
@@ -14448,9 +16347,26 @@ namespace ErgoGridTray
                                             using (StreamReader srLan = new StreamReader(respStream, Encoding.UTF8))
                                             {
                                                 string lanOut = srLan.ReadToEnd();
+                                                if (!String.IsNullOrEmpty(lanOut))
+                                                {
+                                                    try
+                                                    {
+                                                        Dictionary<string, object> jl = ser.Deserialize<Dictionary<string, object>>(lanOut);
+                                                        if (jl != null && jl.ContainsKey("usage") && jl["usage"] is Dictionary<string, object>)
+                                                        {
+                                                            lanToks = GetDictInt((Dictionary<string, object>)jl["usage"], "completion_tokens", 0);
+                                                        }
+                                                        if (lanToks <= 0 && jl != null && jl.ContainsKey("choices")) lanToks = 1;
+                                                        if (lanToks > 0 && onTokensServed != null) onTokensServed(lanToks);
+                                                    }
+                                                    catch { }
+                                                }
                                                 WriteJsonResponse(ns, (int)lanResp.StatusCode, "OK", lanOut);
                                             }
                                         }
+                                        double lanElapsedSec = reqSw.Elapsed.TotalSeconds;
+                                        double lanTps = (lanElapsedSec > 0.05 && lanToks > 0) ? (lanToks / lanElapsedSec) : 0.0;
+                                        RecordRecentRequest(recordedModel, "lan", lanTps, reqSw.ElapsedMilliseconds, "done");
                                         return;
                                     }
                                 }
@@ -14458,7 +16374,11 @@ namespace ErgoGridTray
                                 {
                                     // Once headers or any token have gone out, end this response.
                                     // Never append a second HTTP response or replay a partial generation.
-                                    if (responseStarted) return;
+                                    if (responseStarted)
+                                    {
+                                        RecordRecentRequest(recordedModel, "lan", 0.0, reqSw.ElapsedMilliseconds, "cancelled");
+                                        return;
+                                    }
                                     WebException network = lanEx as WebException;
                                     HttpWebResponse declined = network == null ? null : network.Response as HttpWebResponse;
                                     int statusCode = declined == null ? 0 : (int)declined.StatusCode;
@@ -14468,6 +16388,7 @@ namespace ErgoGridTray
                                         || statusCode == 429 || statusCode == 503);
                                     if (!safe)
                                     {
+                                        RecordRecentRequest(recordedModel, "lan", 0.0, reqSw.ElapsedMilliseconds, "error");
                                         WriteOpenAiErrorResponse(ns, 502, "Worker response uncertain. No replay was attempted.", "worker_interrupted");
                                         return;
                                     }
@@ -14487,6 +16408,7 @@ namespace ErgoGridTray
                         // Strict local-only privacy enforcement: NEVER forward local-only / file-attached requests to remote WAN Hub!
                         if (strictLocalOnly && !isLoopbackCoord)
                         {
+                            RecordRecentRequest(reqModel, defaultRouteMode, 0.0, reqSw.ElapsedMilliseconds, "error");
                             WriteOpenAiErrorResponse(
                                 ns,
                                 403,
@@ -14498,6 +16420,7 @@ namespace ErgoGridTray
 
                         byte[] outReqBytes = Encoding.UTF8.GetBytes(ser.Serialize(reqObj));
                         bool coordinatorStarted = false;
+                        int coordToks = 0;
                         try
                         {
                             HttpWebRequest upReq = (HttpWebRequest)WebRequest.Create(upstreamUrl);
@@ -14544,37 +16467,35 @@ namespace ErgoGridTray
                                     {
                                         ns.Write(sbuf, 0, n);
                                         ns.Flush();
-                                        if (onTokensServed != null)
+                                        try
                                         {
-                                            try
+                                            sseLineBuf.Append(Encoding.UTF8.GetString(sbuf, 0, n));
+                                            string bufText = sseLineBuf.ToString();
+                                            int nlIdx;
+                                            int consumed = 0;
+                                            while ((nlIdx = bufText.IndexOf('\n', consumed)) >= 0)
                                             {
-                                                sseLineBuf.Append(Encoding.UTF8.GetString(sbuf, 0, n));
-                                                string bufText = sseLineBuf.ToString();
-                                                int nlIdx;
-                                                int consumed = 0;
-                                                while ((nlIdx = bufText.IndexOf('\n', consumed)) >= 0)
+                                                string ln = bufText.Substring(consumed, nlIdx - consumed).Trim();
+                                                consumed = nlIdx + 1;
+                                                if (ln.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
                                                 {
-                                                    string ln = bufText.Substring(consumed, nlIdx - consumed).Trim();
-                                                    consumed = nlIdx + 1;
-                                                    if (ln.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                                                    string dataStr = ln.Substring(5).Trim();
+                                                    if (dataStr.Length > 0 && dataStr != "[DONE]" && dataStr.IndexOf("\"choices\"", StringComparison.Ordinal) >= 0)
                                                     {
-                                                        string dataStr = ln.Substring(5).Trim();
-                                                        if (dataStr.Length > 0 && dataStr != "[DONE]" && dataStr.IndexOf("\"choices\"", StringComparison.Ordinal) >= 0)
+                                                        if (dataStr.IndexOf("\"delta\"", StringComparison.Ordinal) >= 0)
                                                         {
-                                                            if (dataStr.IndexOf("\"delta\"", StringComparison.Ordinal) >= 0)
-                                                            {
-                                                                onTokensServed(1);
-                                                            }
+                                                            coordToks++;
+                                                            if (onTokensServed != null) onTokensServed(1);
                                                         }
                                                     }
                                                 }
-                                                if (consumed > 0)
-                                                {
-                                                    sseLineBuf.Remove(0, consumed);
-                                                }
                                             }
-                                            catch { }
+                                            if (consumed > 0)
+                                            {
+                                                sseLineBuf.Remove(0, consumed);
+                                            }
                                         }
+                                        catch { }
                                     }
                                 }
                                 else
@@ -14582,7 +16503,7 @@ namespace ErgoGridTray
                                     using (StreamReader sr = new StreamReader(respStream, Encoding.UTF8))
                                     {
                                         string jsonResp = sr.ReadToEnd();
-                                        if (onTokensServed != null && !String.IsNullOrEmpty(jsonResp))
+                                        if (!String.IsNullOrEmpty(jsonResp))
                                         {
                                             try
                                             {
@@ -14597,18 +16518,27 @@ namespace ErgoGridTray
                                                 {
                                                     toks = 1;
                                                 }
-                                                if (toks > 0) onTokensServed(toks);
+                                                coordToks = toks;
+                                                if (toks > 0 && onTokensServed != null) onTokensServed(toks);
                                             }
                                             catch { }
                                         }
                                         WriteJsonResponse(ns, (int)upResp.StatusCode, "OK", jsonResp);
                                     }
                                 }
+                                double cElapsedSec = reqSw.Elapsed.TotalSeconds;
+                                double cTps = (cElapsedSec > 0.05 && coordToks > 0) ? (coordToks / cElapsedSec) : 0.0;
+                                RecordRecentRequest(reqModel, defaultRouteMode, cTps, reqSw.ElapsedMilliseconds, "done");
                             }
                         }
                         catch (WebException wex)
                         {
+                            RecordRecentRequest(reqModel, defaultRouteMode, 0.0, reqSw.ElapsedMilliseconds, coordinatorStarted ? "cancelled" : "error");
                             if (!coordinatorStarted) HandleUpstreamWebException(ns, wex, "Upstream coordinator chat completion failed.");
+                        }
+                        catch (Exception)
+                        {
+                            RecordRecentRequest(reqModel, defaultRouteMode, 0.0, reqSw.ElapsedMilliseconds, coordinatorStarted ? "cancelled" : "error");
                         }
                         return;
                     }

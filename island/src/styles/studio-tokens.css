@@ -1,0 +1,75 @@
+/* Clean-room Apache-2.0 OnionMint Studio Design Tokens
+ * Dark Mode is default; Light Mode toggled via data-theme="light".
+ * Strictly scoped to CSS custom properties — zero global element resets.
+ */
+
+:root,
+:root[data-theme="dark"],
+.om-studio-doc[data-theme="dark"] {
+  --om-bg: #0e1113;
+  --om-sidebar: #121619;
+  --om-surface: #161a1d;
+  --om-surface-2: #1d2226;
+  --om-surface-hover: #23292e;
+  --om-line: #262c32;
+  --om-line-strong: #363f47;
+  --om-ink: #eef1f3;
+  --om-ink-muted: #96a0a8;
+  --om-ink-subtle: #8b959e;
+  --om-accent: #34d399;
+  --om-accent-hover: #4ade80;
+  --om-accent-ink: #052e20;
+  --om-accent-text: #34d399;
+  --om-accent-tint: rgba(52, 211, 153, 0.14);
+  --om-accent-border: rgba(52, 211, 153, 0.34);
+  --om-warn: #f59e0b;
+  --om-warn-text: #fbbf24;
+  --om-warn-tint: rgba(245, 158, 11, 0.14);
+  --om-warn-border: rgba(245, 158, 11, 0.35);
+  --om-danger: #f87171;
+  --om-danger-text: #fca5a5;
+  --om-danger-tint: rgba(248, 113, 113, 0.14);
+  --om-danger-border: rgba(248, 113, 113, 0.35);
+  --om-code-bg: #1b1f23;
+  --om-code-ink: #e6edf3;
+  --om-code-line: #2d333b;
+  --om-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --om-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --om-shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6);
+  --om-font-sans: "Segoe UI Variable", "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  --om-font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+:root[data-theme="light"],
+.om-studio-doc[data-theme="light"] {
+  --om-bg: #f9fafb;
+  --om-sidebar: #ffffff;
+  --om-surface: #ffffff;
+  --om-surface-2: #f3f4f6;
+  --om-surface-hover: #eef0f3;
+  --om-line: #dee5ee;
+  --om-line-strong: #c5d0de;
+  --om-ink: #1c1e21;
+  --om-ink-muted: #575e66;
+  --om-ink-subtle: #5a626b;
+  --om-accent: #10b981;
+  --om-accent-hover: #34d399;
+  --om-accent-ink: #05261b;
+  --om-accent-text: #047857;
+  --om-accent-tint: #ecfdf5;
+  --om-accent-border: #a7f3d0;
+  --om-warn: #b45309;
+  --om-warn-text: #92400e;
+  --om-warn-tint: #fffbeb;
+  --om-warn-border: #fde68a;
+  --om-danger: #dc2626;
+  --om-danger-text: #b91c1c;
+  --om-danger-tint: #fef2f2;
+  --om-danger-border: #fecaca;
+  --om-code-bg: #1b1f23;
+  --om-code-ink: #e6edf3;
+  --om-code-line: #2d333b;
+  --om-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --om-shadow-md: 0 4px 16px rgba(15, 23, 42, 0.07);
+  --om-shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.14);
+}

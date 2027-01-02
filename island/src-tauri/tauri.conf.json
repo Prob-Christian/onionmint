@@ -25,6 +25,22 @@
         "shadow": false,
         "focus": false,
         "dragDropEnabled": true
+      },
+      {
+        "label": "studio",
+        "title": "OnionMint",
+        "url": "index.html?view=studio",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 860,
+        "minHeight": 600,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "center": true,
+        "visible": true
       }
     ],
     "security": {

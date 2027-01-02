@@ -52,6 +52,10 @@ struct IslandSharedState {
     stopped_runs: Arc<Mutex<interrupt::Stops<String>>>,
     overlay_gen: Arc<AtomicU64>,
     island_dodged: Arc<AtomicBool>,
+    pending_studio_nav: Arc<Mutex<Option<serde_json::Value>>>,
+    shutting_down: Arc<AtomicBool>,
+    tray_spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    tray_child: Arc<Mutex<Option<std::process::Child>>>,
     #[cfg(target_os = "windows")]
     copilot_daemon: Arc<Mutex<Option<std::process::Child>>>,
 }
@@ -636,6 +640,319 @@ async fn extract_local_file(app: AppHandle, path: String) -> Result<ExtractedFil
     })
 }
 
+fn tray_token_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| std::path::PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .map(|base| base.join("OnionMint").join("tray_ui.token"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| std::path::PathBuf::from(p).join(".local").join("share"))
+            })
+            .map(|base| base.join("OnionMint").join("tray_ui.token"))
+    }
+}
+
+fn load_tray_ui_token_from(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Tray control token unavailable: {}", e))?;
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid tray control token format.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn load_tray_ui_token() -> Result<String, String> {
+    let path = tray_token_path()
+        .ok_or_else(|| "Unable to resolve OnionMint tray token directory.".to_string())?;
+    load_tray_ui_token_from(&path)
+}
+
+async fn probe_tray_control_port(client: &reqwest::Client, port: u16) -> Option<u16> {
+    let url = format!("http://127.0.0.1:{port}/health");
+    let resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    if json["proxy"] == "onionmint-tray"
+        && json["port"].as_u64().map_or(true, |p| p == port as u64)
+    {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+async fn find_tray_control_port() -> Option<u16> {
+    use futures_util::{stream::FuturesOrdered, StreamExt};
+    let client = route::client(420).ok()?;
+    let mut probes: FuturesOrdered<_> = LOCAL_PROXY_PORTS
+        .iter()
+        .map(|&port| probe_tray_control_port(&client, port))
+        .collect();
+    while let Some(candidate) = probes.next().await {
+        if candidate.is_some() {
+            return candidate;
+        }
+    }
+    None
+}
+
+async fn resolve_tray_control_port(app: Option<&AppHandle>) -> Result<u16, String> {
+    if let Some(port) = find_tray_control_port().await {
+        return Ok(port);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(a) = app {
+        if let Some(port) = ensure_local_proxy_running(a, "").await {
+            return Ok(port);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
+    Err("Tray control service is offline.".into())
+}
+
+fn build_studio_nav_payload(section: &str, step: Option<u32>) -> serde_json::Value {
+    serde_json::json!({
+        "view": section,
+        "step": step,
+    })
+}
+
+fn merge_tray_action_payload(
+    action: &str,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let act = action.trim();
+    if act.is_empty() {
+        return Err("Tray action must not be empty.".into());
+    }
+    let mut map = match payload {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+        Some(serde_json::Value::Object(m)) => m,
+        Some(_) => return Err("Tray action payload must be a JSON object.".into()),
+    };
+    map.insert("action".into(), serde_json::Value::String(act.to_string()));
+    Ok(serde_json::Value::Object(map))
+}
+
+async fn parse_tray_response(resp: reqwest::Response) -> Result<serde_json::Value, String> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+    if !status.is_success() {
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| {
+                v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+            })
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if text.trim().is_empty() {
+                    format!("Tray returned HTTP {}", status)
+                } else {
+                    text.chars().take(240).collect()
+                }
+            });
+        return Err(msg);
+    }
+    parsed.ok_or_else(|| "Invalid JSON response from Tray.".to_string())
+}
+
+fn ensure_studio_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("studio") {
+        return Some(win);
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "studio",
+        tauri::WebviewUrl::App("index.html?view=studio".into()),
+    )
+    .title("OnionMint")
+    .inner_size(1120.0, 740.0)
+    .min_inner_size(860.0, 600.0)
+    .resizable(true)
+    .decorations(true)
+    .transparent(false)
+    .always_on_top(false)
+    .skip_taskbar(false)
+    .center()
+    .visible(true)
+    .build()
+    .ok()
+}
+
+fn open_studio_window_impl(
+    app: &AppHandle,
+    section: Option<String>,
+    step: Option<u32>,
+) -> Result<(), String> {
+    let win = ensure_studio_window(app)
+        .ok_or_else(|| "Unable to open OnionMint Studio window.".to_string())?;
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    if let Some(s) = section {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let payload = build_studio_nav_payload(trimmed, step);
+            if let Some(shared) = app.try_state::<IslandSharedState>() {
+                if let Ok(mut pending) = shared.pending_studio_nav.lock() {
+                    *pending = Some(payload.clone());
+                }
+            }
+            let _ = app.emit("studio:navigate", payload);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_studio_window(
+    app: AppHandle,
+    section: Option<String>,
+    step: Option<u32>,
+) -> Result<(), String> {
+    open_studio_window_impl(&app, section, step)
+}
+
+#[tauri::command]
+fn take_pending_studio_nav(state: State<'_, IslandSharedState>) -> Option<serde_json::Value> {
+    state
+        .pending_studio_nav
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
+
+#[tauri::command]
+fn toggle_island_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("island") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let _ = app.emit("island:toggle-expand", true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn tray_get_state(app: AppHandle) -> Result<serde_json::Value, String> {
+    let port = resolve_tray_control_port(Some(&app)).await?;
+    let token = load_tray_ui_token()?;
+    let client = route::client(5000)?;
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/_tray/state"))
+        .header("X-OnionMint-Tray-Token", token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Tray state: {}", e))?;
+    parse_tray_response(resp).await
+}
+
+async fn tray_send_action_inner(
+    app: Option<&AppHandle>,
+    action: String,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let body = merge_tray_action_payload(&action, payload)?;
+    let port = resolve_tray_control_port(app).await?;
+    let token = load_tray_ui_token()?;
+    let client = route::client(30000)?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/_tray/action"))
+        .header("X-OnionMint-Tray-Token", token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to send Tray action: {}", e))?;
+    parse_tray_response(resp).await
+}
+
+#[tauri::command]
+async fn tray_send_action(
+    app: AppHandle,
+    action: String,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    tray_send_action_inner(Some(&app), action, payload).await
+}
+
+#[tauri::command]
+async fn tray_get_snippet(tool: String, reveal: bool) -> Result<serde_json::Value, String> {
+    let kind = match tool.trim().to_ascii_lowercase().as_str() {
+        "cursor" => "cursor",
+        "vscode" => "vscode",
+        "claude" => "claude",
+        "python" => "python",
+        "js" => "js",
+        other => return Err(format!("Unsupported snippet tool: {}", other)),
+    };
+    let port = resolve_tray_control_port(None).await?;
+    let token = load_tray_ui_token()?;
+    let rev = if reveal { "1" } else { "0" };
+    let client = route::client(5000)?;
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{port}/_tray/snippets?tool={kind}&reveal={rev}"
+        ))
+        .header("X-OnionMint-Tray-Token", token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch snippet: {}", e))?;
+    parse_tray_response(resp).await
+}
+
+#[tauri::command]
+async fn tray_get_logs(
+    limit: Option<u32>,
+    filter: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let lim = limit.unwrap_or(120).clamp(1, 500);
+    let flt = match filter
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "all" => "all",
+        "pipeline" => "pipeline",
+        "errors" => "errors",
+        "tunnel" => "tunnel",
+        "gpu" => "gpu",
+        other => return Err(format!("Unsupported log filter: {}", other)),
+    };
+    let port = resolve_tray_control_port(None).await?;
+    let token = load_tray_ui_token()?;
+    let client = route::client(5000)?;
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{port}/_tray/logs?limit={lim}&filter={flt}"
+        ))
+        .header("X-OnionMint-Tray-Token", token)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch logs: {}", e))?;
+    parse_tray_response(resp).await
+}
+
 #[cfg(target_os = "windows")]
 async fn ensure_local_proxy_running(app: &AppHandle, preferred_url: &str) -> Option<u16> {
     let pinned = preferred_url
@@ -648,14 +965,79 @@ async fn ensure_local_proxy_running(app: &AppHandle, preferred_url: &str) -> Opt
     if pinned.is_some() {
         return None;
     }
-    let exe = find_onionmint_tray_exe(Some(app))?;
-    std::process::Command::new(exe)
-        .arg("--minimized")
-        .spawn()
-        .ok()?;
+    let shared = app.try_state::<IslandSharedState>();
+    if shared
+        .as_ref()
+        .is_some_and(|s| s.shutting_down.load(Ordering::Acquire))
+    {
+        return None;
+    }
+    let spawn_lock = shared.as_ref().map(|s| s.tray_spawn_lock.clone());
+    let _guard = match spawn_lock {
+        Some(ref m) => Some(m.lock().await),
+        None => None,
+    };
+
+    if let Some(found) = route::find(&LOCAL_PROXY_PORTS, None).await {
+        return Some(found.port);
+    }
+    if let Some(ctrl_port) = find_tray_control_port().await {
+        return Some(ctrl_port);
+    }
+    if shared
+        .as_ref()
+        .is_some_and(|s| s.shutting_down.load(Ordering::Acquire))
+    {
+        return None;
+    }
+
+    let mut already_running = false;
+    if let Some(ref s) = shared {
+        if let Ok(mut slot) = s.tray_child.lock() {
+            if let Some(existing) = slot.as_mut() {
+                if existing.try_wait().ok().flatten().is_none() {
+                    already_running = true;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    if !already_running {
+        let exe = find_onionmint_tray_exe(Some(app))?;
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new(exe)
+            .args([
+                "--headless",
+                "--parent-pid",
+                &std::process::id().to_string(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .ok()?;
+        if let Some(ref s) = shared {
+            if let Ok(mut slot) = s.tray_child.lock() {
+                *slot = Some(child);
+            }
+        }
+    }
+
     let end = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < end {
+        if shared
+            .as_ref()
+            .is_some_and(|s| s.shutting_down.load(Ordering::Acquire))
+        {
+            return None;
+        }
         tokio::time::sleep(Duration::from_millis(180)).await;
+        if let Some(port) = find_tray_control_port().await {
+            return Some(port);
+        }
         if let Some(found) = route::find(&LOCAL_PROXY_PORTS, None).await {
             return Some(found.port);
         }
@@ -1704,6 +2086,85 @@ fn spawn_local_hook_server(app: AppHandle, shared: IslandSharedState) {
     });
 }
 
+#[cfg(target_os = "windows")]
+fn send_tray_shutdown_sync() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let Ok(token) = load_tray_ui_token() else {
+        return;
+    };
+    let mut target_port = None;
+    for port in LOCAL_PROXY_PORTS {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(80)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(160)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(160)));
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::take(&mut stream, 8192).read_to_end(&mut buf);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("\"onionmint-tray\"") {
+                    target_port = Some(port);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(port) = target_port else {
+        return;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        let body = r#"{"action":"shutdown"}"#;
+        let req = format!(
+            "POST /_tray/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OnionMint-Tray-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let mut resp = [0u8; 512];
+        let _ = stream.read(&mut resp);
+    }
+}
+
+fn shutdown_managed_processes(app: &AppHandle, shared: &IslandSharedState) {
+    if shared.shutting_down.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    shared.voice.stop(None, true);
+    if let Ok(mut chat) = shared.chat.lock() {
+        chat.cancel_current();
+    }
+    interrupt(shared, None);
+    clear_overlay(app, shared);
+    #[cfg(target_os = "windows")]
+    {
+        whisper_voice::shutdown_whisper_server();
+        shutdown_warm_copilot_daemon(shared);
+        let tray_child_opt = shared.tray_child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = tray_child_opt {
+            send_tray_shutdown_sync();
+            let deadline = std::time::Instant::now() + Duration::from_millis(1000);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shared = IslandSharedState::default();
@@ -1711,7 +2172,7 @@ pub fn run() {
 
     let shared_for_tray = shared.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1735,6 +2196,14 @@ pub fn run() {
                 .build(),
         )
         .manage(shared)
+        .on_window_event(|window, event| {
+            if window.label() == "studio" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(move |app| {
             // 0. Register global Ctrl+Shift+Space push-to-talk hotkey (works from ANY app!)
             {
@@ -1754,25 +2223,65 @@ pub fn run() {
             let _ = ensure_overlay_window(app.handle());
 
             // 2. Build clean native System Tray menu (Windows 11 Tray + macOS Menu Bar)
-            let open_item = MenuItem::with_id(app, "open", "Open OnionMint", true, None::<&str>)?;
-            let settings_item =
-                MenuItem::with_id(app, "settings", "Settings...", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(app, "pause", "Pause", true, None::<&str>)?;
+            let open_studio_item =
+                MenuItem::with_id(app, "open_studio", "Open OnionMint Studio", true, None::<&str>)?;
+            let toggle_island_item = MenuItem::with_id(
+                app,
+                "toggle_island",
+                "Toggle Floating Island (Ctrl+Shift+Space)",
+                true,
+                None::<&str>,
+            )?;
+            let connect_device_item = MenuItem::with_id(
+                app,
+                "connect_device",
+                "Connect Another Device…",
+                true,
+                None::<&str>,
+            )?;
+            let pause_sharing_item =
+                MenuItem::with_id(app, "pause_sharing", "Pause Sharing", true, None::<&str>)?;
+            let pause_island_item =
+                MenuItem::with_id(app, "pause_island", "Pause Island", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu =
-                Menu::with_items(app, &[&open_item, &settings_item, &pause_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_studio_item,
+                    &toggle_island_item,
+                    &connect_device_item,
+                    &pause_sharing_item,
+                    &pause_island_item,
+                    &quit_item,
+                ],
+            )?;
 
             let tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("OnionMint Island (Ctrl+Shift+Space)")
+                .tooltip("OnionMint (Ctrl+Shift+Space)")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "open" => {
-                        let _ = app.emit("island:open-mode", "home");
+                    "open_studio" => {
+                        let _ = open_studio_window_impl(app, None, None);
                     }
-                    "settings" => {
-                        let _ = app.emit("island:open-mode", "settings");
+                    "toggle_island" => {
+                        let _ = toggle_island_window(app.clone());
                     }
-                    "pause" => {
+                    "connect_device" => {
+                        let _ = open_studio_window_impl(app, Some("onboarding".into()), Some(2));
+                    }
+                    "pause_sharing" => {
+                        let app_bg = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tray_send_action_inner(
+                                Some(&app_bg),
+                                "toggle_sharing".into(),
+                                None,
+                            )
+                            .await;
+                            let _ = app_bg.emit("studio:state-dirty", true);
+                        });
+                    }
+                    "pause_island" => {
                         if let Ok(mut p) = shared_for_tray.paused.lock() {
                             *p = !*p;
                         }
@@ -1785,17 +2294,8 @@ pub fn run() {
                         let _ = app.emit("island:toggle-pause", true);
                     }
                     "quit" => {
-                        shared_for_tray.voice.stop(None, true);
-                        if let Ok(mut chat) = shared_for_tray.chat.lock() {
-                            chat.cancel_current();
-                        }
-                        interrupt(&shared_for_tray, None);
-                        #[cfg(target_os = "windows")]
-                        {
-                            whisper_voice::shutdown_whisper_server();
-                            shutdown_warm_copilot_daemon(&shared_for_tray);
-                        }
-                        std::thread::sleep(Duration::from_millis(90));
+                        shutdown_managed_processes(app, &shared_for_tray);
+                        std::thread::sleep(Duration::from_millis(60));
                         app.exit(0);
                     }
                     _ => {}
@@ -1807,7 +2307,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let _ = tray.app_handle().emit("island:toggle-expand", true);
+                        let _ = open_studio_window_impl(tray.app_handle(), None, None);
                     }
                 });
 
@@ -1827,7 +2327,7 @@ pub fn run() {
                 spawn_warm_copilot_daemon_bg(shared_for_setup);
             }
 
-            // 4. On Windows: auto-start bundled OnionMintTray.exe --minimized if no local proxy is up yet (zero-config 1-installer experience!)
+            // 4. On Windows: auto-start bundled OnionMintTray.exe --headless if no local proxy is up yet
             #[cfg(target_os = "windows")]
             {
                 let app_bg = app.handle().clone();
@@ -1857,9 +2357,23 @@ pub fn run() {
             set_overlay_state,
             open_terminal_window,
             open_external_url,
+            tray_get_state,
+            tray_send_action,
+            tray_get_snippet,
+            tray_get_logs,
+            open_studio_window,
+            take_pending_studio_nav,
+            toggle_island_window,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OnionMint Island");
+        .build(tauri::generate_context!())
+        .expect("error while building OnionMint Island");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let shared = app_handle.state::<IslandSharedState>();
+            shutdown_managed_processes(app_handle, &shared);
+        }
+    });
 }
 
 // The diagnostic executable has a separate, minimal native command list.
@@ -1921,6 +2435,12 @@ pub fn run_listening_check() {
     tauri::Builder::default()
         .manage(IslandSharedState::default())
         .append_invoke_initialization_script("\n;window.__ISLAND_LISTENING_CHECK__=true;\n")
+        .setup(|app| {
+            if let Some(w) = app.get_webview_window("studio") {
+                let _ = w.close();
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -1936,4 +2456,60 @@ pub fn run_listening_check() {
         ])
         .run(tauri::generate_context!())
         .expect("Unable to open Island listening check");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tray_token_loader_validates_64_hex_and_rejects_malformed() {
+        let dir = std::env::temp_dir().join(format!("om_token_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.token");
+        assert!(load_tray_ui_token_from(&missing).is_err());
+
+        let short_file = dir.join("short.token");
+        std::fs::write(&short_file, "aabbccdd").unwrap();
+        assert!(load_tray_ui_token_from(&short_file).is_err());
+
+        let non_hex_file = dir.join("nonhex.token");
+        std::fs::write(&non_hex_file, format!("{}z", "a".repeat(63))).unwrap();
+        assert!(load_tray_ui_token_from(&non_hex_file).is_err());
+
+        let valid_hex = "0123456789abcdefABCDEF01234567890123456789abcdef0123456789abcdef";
+        assert_eq!(valid_hex.len(), 64);
+        let valid_file = dir.join("valid.token");
+        std::fs::write(&valid_file, format!("  {}\r\n", valid_hex)).unwrap();
+        assert_eq!(load_tray_ui_token_from(&valid_file).unwrap(), valid_hex);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_navigation_payload_and_action_merge() {
+        let nav_step = build_studio_nav_payload("onboarding", Some(2));
+        assert_eq!(nav_step, json!({ "view": "onboarding", "step": 2 }));
+
+        let nav_plain = build_studio_nav_payload("monitor", None);
+        assert_eq!(nav_plain, json!({ "view": "monitor", "step": null }));
+
+        let merged_none = merge_tray_action_payload("toggle_sharing", None).unwrap();
+        assert_eq!(merged_none, json!({ "action": "toggle_sharing" }));
+
+        let merged_obj = merge_tray_action_payload(
+            "set_pool_mode",
+            Some(json!({ "pool_mode": "room", "action": "stale" })),
+        )
+        .unwrap();
+        assert_eq!(
+            merged_obj,
+            json!({ "pool_mode": "room", "action": "set_pool_mode" })
+        );
+
+        assert!(merge_tray_action_payload("   ", None).is_err());
+        assert!(merge_tray_action_payload("toggle_sharing", Some(json!([1, 2]))).is_err());
+    }
 }
