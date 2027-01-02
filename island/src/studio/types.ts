@@ -293,10 +293,10 @@ function createInitialPreviewState(): TrayState {
     is_onion_route: false,
     account_linked: true,
     account_masked: "4829-****-****-6058",
-    direct_lan_peer: "10.0.0.87:11491 (qwen3-vl-2b)",
+    direct_lan_peer: "192.168.1.42:11491 (qwen3-vl-2b)",
     lan_peers: [
       {
-        endpoint: "10.0.0.87:11491",
+        endpoint: "192.168.1.42:11491",
         node_name: "Laptop-GPU",
         model_id: "qwen3-vl-2b",
         loaded_models: ["qwen3-vl-2b"],
@@ -605,7 +605,7 @@ export async function trayGetLogs(
       lines: [
         "[15:31:10] [gpu] Detected 3x GTX 1070 / 1070 Ti (24576 MB total, CUDA)",
         "[15:31:14] [pipeline] Loaded flagship-35b-moe shard 2/8 in room mode",
-        "[15:32:02] [tunnel] Discovered Direct LAN peer 10.0.0.87:11491 (Laptop-GPU)",
+        "[15:32:02] [tunnel] Discovered Direct LAN peer 192.168.1.42:11491 (Laptop-GPU)",
         "[15:33:51] [pipeline] Completed /v1/chat/completions (36.3 tok/s, 8.7s)",
       ].filter((line) => filter === "all" || line.includes(`[${filter}]`)),
     };
